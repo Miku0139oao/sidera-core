@@ -19,7 +19,18 @@ import (
 	aTLS "github.com/sagernet/sing/common/tls"
 )
 
-var errMissingServerName = E.New("missing server_name or insecure=true")
+var (
+	errMissingServerName         = E.New("missing server_name or insecure=true")
+	errRealityVerificationFailed = E.New("reality verification failed")
+)
+
+// IsRealityVerificationFailed reports whether err was returned because the
+// REALITY server rejected authentication and a decoy fallback was scheduled.
+// The connection belongs to the fallback goroutine in that case and must not
+// be closed by the dialer.
+func IsRealityVerificationFailed(err error) bool {
+	return errors.Is(err, errRealityVerificationFailed)
+}
 
 func parseTLSSpoofOptions(serverName string, options option.OutboundTLSOptions) (string, tlsspoof.Method, error) {
 	spoof, method, err := tlsspoof.ParseOptions(options.Spoof, options.SpoofMethod)
@@ -162,7 +173,9 @@ func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr
 	}
 	tlsConn, err := aTLS.ClientHandshake(ctx, conn, d.config)
 	if err != nil {
-		conn.Close()
+		if !errors.Is(err, errRealityVerificationFailed) {
+			conn.Close()
+		}
 		var echErr *tls.ECHRejectionError
 		if echRetry && errors.As(err, &echErr) && len(echErr.RetryConfigList) > 0 {
 			if setECHRetryConfig(d.config, echErr.RetryConfigList) {

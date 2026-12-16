@@ -218,12 +218,14 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	}
 
 	if !verifier.verified {
-		// The dialer closes conn as soon as this method returns an error. Keep
-		// fallback ownership here and join it before releasing the connection.
-		fallbackCtx, cancelFallback := boundedRealityFallbackContext(ctx, e.HandshakeTimeout())
-		_ = realityClientFallback(fallbackCtx, e.ctx, uConn, e.uClient.ServerName(), e.uClient.id)
-		cancelFallback()
-		return nil, E.New("reality verification failed")
+		// Keep the connection on the outbound context: the dialer returns
+		// immediately and leaves the decoy fallback running in the background.
+		go func() {
+			fallbackCtx, cancelFallback := boundedRealityFallbackContext(e.ctx, e.HandshakeTimeout())
+			defer cancelFallback()
+			_ = realityClientFallback(fallbackCtx, e.ctx, uConn, e.uClient.ServerName(), e.uClient.id)
+		}()
+		return nil, errRealityVerificationFailed
 	}
 
 	return &realityClientConnWrapper{uConn}, nil
@@ -286,7 +288,6 @@ func realityClientFallback(ctx context.Context, configContext context.Context, u
 		},
 	}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport}
 	serverAddress := M.ParseSocksaddrHostPort(serverName, 0)
 	host := serverAddress.AddrString()
 	if serverAddress.IsIPv6() {
@@ -298,7 +299,7 @@ func realityClientFallback(ctx context.Context, configContext context.Context, u
 	}
 	request.Header.Set("User-Agent", fingerprint.Client)
 	request.AddCookie(&http.Cookie{Name: "padding", Value: strings.Repeat("0", mRand.Intn(32)+30)})
-	response, err := client.Do(request)
+	response, err := transport.RoundTrip(request)
 	if err != nil {
 		return err
 	}

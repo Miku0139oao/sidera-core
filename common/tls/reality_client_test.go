@@ -4,21 +4,28 @@ package tls
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	utls "github.com/metacubex/utls"
+	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
 	"golang.org/x/net/http2"
 )
 
@@ -332,4 +339,205 @@ func newRealityTestCertificate(t *testing.T) utls.Certificate {
 		t.Fatal(err)
 	}
 	return certificate
+}
+
+type stubRealityHandshakeConfig struct {
+	err error
+}
+
+func (c *stubRealityHandshakeConfig) ServerName() string                { return "decoy.example" }
+func (c *stubRealityHandshakeConfig) SetServerName(string)              {}
+func (c *stubRealityHandshakeConfig) NextProtos() []string              { return nil }
+func (c *stubRealityHandshakeConfig) SetNextProtos([]string)            {}
+func (c *stubRealityHandshakeConfig) HandshakeTimeout() time.Duration   { return time.Second }
+func (c *stubRealityHandshakeConfig) SetHandshakeTimeout(time.Duration) {}
+func (c *stubRealityHandshakeConfig) Clone() Config                     { return c }
+func (c *stubRealityHandshakeConfig) STDConfig() (*STDConfig, error) {
+	return nil, E.New("unsupported")
+}
+func (c *stubRealityHandshakeConfig) Client(net.Conn) (Conn, error) { return nil, c.err }
+func (c *stubRealityHandshakeConfig) ClientHandshake(context.Context, net.Conn) (Conn, error) {
+	return nil, c.err
+}
+
+type fixedConnDialer struct {
+	conn net.Conn
+}
+
+func (d *fixedConnDialer) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return d.conn, nil
+}
+
+func (d *fixedConnDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, E.New("unsupported")
+}
+
+func TestDefaultDialerPreservesRealityFallbackConnection(t *testing.T) {
+	destination := M.ParseSocksaddrHostPort("decoy.example", 443)
+	runDial := func(t *testing.T, handshakeErr error) *closeTrackingConn {
+		t.Helper()
+		clientSide, serverSide := net.Pipe()
+		defer serverSide.Close()
+		trackedConn := &closeTrackingConn{Conn: clientSide}
+		dialer := NewDialer(&fixedConnDialer{conn: trackedConn}, &stubRealityHandshakeConfig{err: handshakeErr}).(*defaultDialer)
+		conn, err := dialer.dialContext(context.Background(), destination, true)
+		if conn != nil {
+			t.Fatalf("dialContext returned connection %T on error", conn)
+		}
+		if !errors.Is(err, handshakeErr) {
+			t.Fatalf("dialContext error = %v, want %v", err, handshakeErr)
+		}
+		return trackedConn
+	}
+
+	trackedConn := runDial(t, errRealityVerificationFailed)
+	if trackedConn.closeCount.Load() != 0 {
+		t.Fatalf("dialer closed connection owned by REALITY fallback: close count %d", trackedConn.closeCount.Load())
+	}
+	trackedConn = runDial(t, E.New("handshake failed"))
+	if trackedConn.closeCount.Load() != 1 {
+		t.Fatalf("dialer close count = %d, want 1", trackedConn.closeCount.Load())
+	}
+}
+
+func TestRealityClientHandshakeFallbackIsAsynchronous(t *testing.T) {
+	const serverName = "decoy.example"
+	serverCertificate, rootPool := newRealityTestDecoyCertificate(t, serverName)
+	ephemeralKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uClient := &UTLSClientConfig{
+		ctx:              context.Background(),
+		config:           &utls.Config{RootCAs: rootPool},
+		handshakeTimeout: 5 * time.Second,
+		id:               utls.HelloChrome_Auto,
+	}
+	uClient.SetServerName(serverName)
+	uClient.SetNextProtos([]string{http2.NextProtoTLS})
+	realityConfig := &RealityClientConfig{
+		ctx:       context.Background(),
+		uClient:   uClient,
+		publicKey: ephemeralKey.PublicKey().Bytes(),
+		shortID:   [8]byte{1, 2, 3, 4, 5, 6, 7, 8},
+	}
+
+	clientSide, serverSide := net.Pipe()
+	deadline := time.Now().Add(5 * time.Second)
+	_ = clientSide.SetDeadline(deadline)
+	_ = serverSide.SetDeadline(deadline)
+	requestReceived := make(chan struct{})
+	releaseResponse := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseResponse) })
+	}
+	defer release()
+	serverDone := make(chan error, 1)
+	go func() {
+		serverTLS := utls.Server(serverSide, &utls.Config{
+			Certificates:           []utls.Certificate{serverCertificate},
+			NextProtos:             []string{http2.NextProtoTLS},
+			SessionTicketsDisabled: true,
+		})
+		if err := serverTLS.Handshake(); err != nil {
+			serverDone <- err
+			return
+		}
+		server := new(http2.Server)
+		server.ServeConn(serverTLS, &http2.ServeConnOpts{Handler: http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			close(requestReceived)
+			<-releaseResponse
+			_, _ = writer.Write([]byte("decoy response"))
+		})})
+		serverDone <- nil
+	}()
+
+	clientDone := make(chan error, 1)
+	go func() {
+		conn, err := realityConfig.ClientHandshake(context.Background(), clientSide)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		clientDone <- err
+	}()
+	select {
+	case err = <-clientDone:
+	case <-time.After(time.Second):
+		release()
+		t.Fatal("ClientHandshake blocked on the decoy fallback")
+	}
+	if !errors.Is(err, errRealityVerificationFailed) {
+		var serverErr error
+		select {
+		case serverErr = <-serverDone:
+		case <-time.After(time.Second):
+		}
+		t.Fatalf("ClientHandshake error = %v, want %v (decoy server: %v)", err, errRealityVerificationFailed, serverErr)
+	}
+	select {
+	case <-requestReceived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("decoy did not receive fallback request")
+	}
+	release()
+	select {
+	case err = <-serverDone:
+		if err != nil {
+			t.Fatalf("decoy server: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("decoy server did not stop after fallback completed")
+	}
+	_ = clientSide.Close()
+	_ = serverSide.Close()
+}
+
+func newRealityTestDecoyCertificate(t *testing.T, serverName string) (utls.Certificate, *x509.CertPool) {
+	t.Helper()
+	now := time.Now()
+	rootPrivateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "reality test root"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	rootDER, err := x509.CreateCertificate(rand.Reader, rootTemplate, rootTemplate, &rootPrivateKey.PublicKey, rootPrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootCertificate, err := x509.ParseCertificate(rootDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafPrivateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: serverName},
+		DNSNames:     []string{serverName},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, rootCertificate, &leafPrivateKey.PublicKey, rootPrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootPool := x509.NewCertPool()
+	rootPool.AddCert(rootCertificate)
+	return utls.Certificate{
+		Certificate: [][]byte{leafDER},
+		PrivateKey:  leafPrivateKey,
+	}, rootPool
 }
