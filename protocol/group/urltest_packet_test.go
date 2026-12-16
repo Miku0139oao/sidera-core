@@ -34,11 +34,14 @@ func newPacketTestURLTest(connection adapter.ConnectionManager, outbounds ...ada
 func TestURLTestNewPacketConnectionWrapsInterruptGroup(t *testing.T) {
 	manager := &recordingConnectionManager{}
 	packetConn := &recordingGroupPacketConn{}
-	outbound := newStubGroupOutbound("plain", nil, packetConn)
-	urlTest := newPacketTestURLTest(manager, outbound)
+	handler := newRecordingHandlerOutbound("handler", nil, packetConn, manager)
+	urlTest := newPacketTestURLTest(manager, handler)
 	metadata := adapter.InboundContext{Destination: M.Socksaddr{Fqdn: "example.com", Port: 443}}
-	urlTest.NewPacketConnection(context.Background(), &recordingGroupPacketConn{}, metadata, nil)
+	inboundConn := &recordingGroupPacketConn{}
+	urlTest.NewPacketConnection(context.Background(), inboundConn, metadata, nil)
+	require.Zero(t, handler.packetConnectionCalled.Load(), "URLTest must not forward packet connections directly to a handler member")
 	require.Same(t, urlTest, manager.packetConnectionThis)
+	require.Same(t, inboundConn, manager.packetConnInbound)
 	require.NoError(t, manager.dialErr)
 	require.NotNil(t, manager.packetConn)
 	require.NotSame(t, packetConn, manager.packetConn, "successful packet connection must be wrapped by the URLTest interrupt group")
@@ -93,6 +96,27 @@ func TestURLTestNewPacketConnectionRoutesRejectedDialThroughHistory(t *testing.T
 		require.Nil(t, manager.packetConn)
 		require.Nil(t, history.LoadURLTestHistory("real"))
 		require.NotNil(t, history.LoadURLTestHistory("other"))
+		require.Same(t, healthy, urlTest.group.selected(N.NetworkUDP))
+	})
+	t.Run("handler_member", func(t *testing.T) {
+		manager := &recordingConnectionManager{}
+		history := urltest.NewHistoryStorage()
+		failing := newRecordingHandlerOutbound("failing", nil, nil, manager)
+		failing.listenErr = rejectedErr
+		healthy := newStubGroupOutbound("healthy", nil, &recordingGroupPacketConn{})
+		urlTest := newPacketTestURLTest(manager, failing, healthy)
+		urlTest.group.history = history
+		history.StoreURLTestHistory("failing", &adapter.URLTestHistory{Time: time.Now(), Delay: 100})
+		history.StoreURLTestHistory("healthy", &adapter.URLTestHistory{Time: time.Now(), Delay: 20})
+
+		urlTest.NewPacketConnection(context.Background(), &recordingGroupPacketConn{}, metadata, nil)
+
+		require.Zero(t, failing.packetConnectionCalled.Load(), "URLTest must not forward packet connections directly to a handler member")
+		require.Same(t, urlTest, manager.packetConnectionThis)
+		require.ErrorIs(t, manager.dialErr, adapter.ErrPacketConnectionRejected)
+		require.Nil(t, manager.packetConn)
+		require.Nil(t, history.LoadURLTestHistory("failing"))
+		require.NotNil(t, history.LoadURLTestHistory("healthy"))
 		require.Same(t, healthy, urlTest.group.selected(N.NetworkUDP))
 	})
 }
