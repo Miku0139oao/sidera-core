@@ -187,6 +187,9 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 			Interval: keepInterval,
 		}
 	}
+	if options.TCPMultiPath {
+		dialer.SetMultipathTCP(true)
+	}
 	var udpFragment bool
 	if options.UDPFragment != nil {
 		udpFragment = *options.UDPFragment
@@ -224,9 +227,6 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 	} else if options.UDPBindPort != 0 {
 		udpDialer6.LocalAddr = &net.UDPAddr{IP: net.IPv6unspecified, Port: int(options.UDPBindPort)}
 		udpAddr6 = M.SocksaddrFrom(netip.IPv6Unspecified(), options.UDPBindPort).String()
-	}
-	if options.TCPMultiPath {
-		dialer4.SetMultipathTCP(true)
 	}
 	tcpDialer4 := tfo.Dialer{Dialer: dialer4, DisableTFO: !options.TCPFastOpen}
 	tcpDialer6 := tfo.Dialer{Dialer: dialer6, DisableTFO: !options.TCPFastOpen}
