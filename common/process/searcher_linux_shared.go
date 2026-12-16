@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -52,7 +53,7 @@ type uidProcessPathCache struct {
 }
 
 type uidProcessPaths struct {
-	entries map[uint32]string
+	entries map[uint32][]string
 }
 
 func newSocketDiagConn(family, protocol uint8) *socketDiagConn {
@@ -100,28 +101,28 @@ func newUIDProcessPathCache(ttl time.Duration) *uidProcessPathCache {
 	return &uidProcessPathCache{cache: cache}
 }
 
-// findProcessPath looks the socket inode up under its creating uid first and
+// findProcessPaths looks the socket inode up under its creating uid first and
 // then falls back to a scan of all users: the socket keeps the uid it was
 // created with, while /proc reflects the current uid of the process, so a
 // socket created before a privilege drop only appears under the all-user scan.
-func (c *uidProcessPathCache) findProcessPath(targetInode, uid uint32) (string, error) {
+func (c *uidProcessPathCache) findProcessPaths(targetInode, uid uint32) ([]string, error) {
 	for _, scanUID := range []uint32{uid, processPathsAllUsers} {
 		if cached, ok := c.cache.Get(scanUID); ok {
-			if processPath, found := cached.entries[targetInode]; found {
-				return processPath, nil
+			if processPaths, found := cached.entries[targetInode]; found {
+				return processPaths, nil
 			}
 		}
 		processPaths, err := buildProcessPathByUIDCache(scanUID)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		c.cache.Add(scanUID, &uidProcessPaths{entries: processPaths})
-		processPath, found := processPaths[targetInode]
+		inodePaths, found := processPaths[targetInode]
 		if found {
-			return processPath, nil
+			return inodePaths, nil
 		}
 	}
-	return "", E.New("process of uid(", uid, "), inode(", targetInode, ") not found")
+	return nil, E.New("process of uid(", uid, "), inode(", targetInode, ") not found")
 }
 
 func (c *socketDiagConn) Close() error {
@@ -410,13 +411,13 @@ func shouldRetrySocketDiag(err error) bool {
 	return err != nil && !errors.Is(err, ErrNotFound)
 }
 
-func buildProcessPathByUIDCache(uid uint32) (map[uint32]string, error) {
+func buildProcessPathByUIDCache(uid uint32) (map[uint32][]string, error) {
 	files, err := os.ReadDir(pathProc)
 	if err != nil {
 		return nil, err
 	}
 	buffer := make([]byte, syscall.PathMax)
-	processPaths := make(map[uint32]string)
+	processPaths := make(map[uint32][]string)
 	for _, file := range files {
 		if !file.IsDir() || !isPid(file.Name()) {
 			continue
@@ -453,8 +454,8 @@ func buildProcessPathByUIDCache(uid uint32) (map[uint32]string, error) {
 			if !ok {
 				continue
 			}
-			if _, loaded := processPaths[inode]; !loaded {
-				processPaths[inode] = exePath
+			if !slices.Contains(processPaths[inode], exePath) {
+				processPaths[inode] = append(processPaths[inode], exePath)
 			}
 		}
 	}

@@ -58,11 +58,14 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 	processInfo := &adapter.ConnectionOwner{
 		UserId: int32(uid),
 	}
-	processPath, err := s.processPathCache.findProcessPath(inode, uid)
+	processPaths, err := s.processPathCache.findProcessPaths(inode, uid)
 	if err != nil {
 		s.logger.DebugContext(ctx, "find process path: ", err)
 	} else {
-		processInfo.ProcessPath = processPath
+		processInfo.ProcessPaths = processPaths
+		if len(processPaths) > 0 {
+			processInfo.ProcessPath = processPaths[0]
+		}
 	}
 	return processInfo, nil
 }

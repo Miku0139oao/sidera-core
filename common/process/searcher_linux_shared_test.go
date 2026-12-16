@@ -70,12 +70,12 @@ func TestProcessPathAllUsersFallback(t *testing.T) {
 
 	processPaths, err := buildProcessPathByUIDCache(processPathsAllUsers)
 	require.NoError(t, err)
-	require.Equal(t, executable, processPaths[inode])
+	require.Equal(t, []string{executable}, processPaths[inode])
 
 	// A socket looked up under a uid that does not own it falls through to the
 	// all-users scan instead of failing.
 	cache := newUIDProcessPathCache(time.Second)
-	processPath, err := cache.findProcessPath(inode, uint32(os.Getuid())+1)
+	paths, err := cache.findProcessPaths(inode, uint32(os.Getuid())+1)
 	require.NoError(t, err)
-	require.Equal(t, executable, processPath)
+	require.Equal(t, []string{executable}, paths)
 }

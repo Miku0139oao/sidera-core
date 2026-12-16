@@ -3,13 +3,18 @@
 package process
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/log"
 	N "github.com/sagernet/sing/common/network"
 
@@ -65,4 +70,57 @@ func TestResolveSocketByNetlinkIPv4Mapped(t *testing.T) {
 			require.Equal(t, socketInode(t, conn.(syscall.Conn)), inode)
 		})
 	}
+}
+
+func TestLinuxSearcherReportsEveryProcessSharingSocket(t *testing.T) {
+	t.Parallel()
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("sleep binary not available: ", err)
+	}
+	executable, err := os.Executable()
+	require.NoError(t, err)
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	client, err := net.Dial("tcp4", listener.Addr().String())
+	require.NoError(t, err)
+	defer client.Close()
+	// Duplicate the descriptor so a second process holds the same socket.
+	socketFile, err := client.(*net.TCPConn).File()
+	require.NoError(t, err)
+	defer socketFile.Close()
+
+	child := exec.Command(sleepPath, "30")
+	child.ExtraFiles = []*os.File{socketFile}
+	require.NoError(t, child.Start())
+	t.Cleanup(func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	})
+	childPath, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", child.Process.Pid))
+	require.NoError(t, err)
+
+	searcher, err := NewSearcher(Config{Logger: log.NewNOPFactory().NewLogger("test")})
+	require.NoError(t, err)
+	defer searcher.Close()
+
+	source := netip.MustParseAddrPort(client.LocalAddr().String())
+	destination := netip.MustParseAddrPort(listener.Addr().String())
+	var info *adapter.ConnectionOwner
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		info, err = searcher.FindProcessInfo(context.Background(), N.NetworkTCP, source, destination)
+		if err == nil && len(info.ProcessPaths) >= 2 || time.Now().After(deadline) {
+			break
+		}
+		searcher.ResetCache()
+		time.Sleep(50 * time.Millisecond)
+	}
+	require.NoError(t, err)
+	require.Len(t, info.ProcessPaths, 2)
+	require.Equal(t, info.ProcessPaths[0], info.ProcessPath)
+	require.Contains(t, info.ProcessPaths, executable)
+	require.Contains(t, info.ProcessPaths, childPath)
 }
