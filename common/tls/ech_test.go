@@ -337,6 +337,7 @@ func (c *echSessionIDTestConfig) ECHConfigList() []byte             { return c.e
 func (c *echSessionIDTestConfig) SetECHConfigList(config []byte) {
 	c.echConfig = append(c.echConfig[:0], config...)
 }
+
 func (c *echSessionIDTestConfig) Clone() Config {
 	cloned := *c
 	cloned.echConfig = append([]byte(nil), c.echConfig...)

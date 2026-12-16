@@ -135,6 +135,7 @@ func (c *httpBlockingWriteConn) Write(p []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 }
+
 func (c *httpBlockingWriteConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
