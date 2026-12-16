@@ -19,6 +19,7 @@ import (
 
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/ws"
 )
 
@@ -338,6 +339,36 @@ func TestEarlyWebsocketWriteBufferFailureReleasesOwnership(t *testing.T) {
 	}
 	if buffer.Cap() != 0 {
 		t.Fatal("failed first WriteBuffer did not release ownership")
+	}
+}
+
+type earlyHeadroomWrapper struct {
+	inner *EarlyWebsocketConn
+}
+
+func (w earlyHeadroomWrapper) FrontHeadroom() int { return 7 }
+func (w earlyHeadroomWrapper) Upstream() any      { return w.inner }
+
+func TestEarlyWebsocketHeadroom(t *testing.T) {
+	early := newEarlyWebsocketConn(&Client{}, context.Background())
+	if front := N.CalculateFrontHeadroom(early); front != ws.MaxHeaderSize {
+		t.Fatalf("pending front headroom = %d, want %d", front, ws.MaxHeaderSize)
+	}
+	if rear := N.CalculateRearHeadroom(early); rear != 0 {
+		t.Fatalf("pending rear headroom = %d, want 0", rear)
+	}
+	wrapped := earlyHeadroomWrapper{inner: early}
+	if front := N.CalculateFrontHeadroom(wrapped); front != 7+ws.MaxHeaderSize {
+		t.Fatalf("wrapped pending front headroom = %d, want %d", front, 7+ws.MaxHeaderSize)
+	}
+	if err := early.finishSetup(NewConn(newWebsocketMemoryConn(nil), nil, ws.StateClientSide), nil); err != nil {
+		t.Fatal(err)
+	}
+	if front := N.CalculateFrontHeadroom(early); front != ws.MaxHeaderSize {
+		t.Fatalf("connected front headroom = %d, want %d", front, ws.MaxHeaderSize)
+	}
+	if rear := N.CalculateRearHeadroom(early); rear != 0 {
+		t.Fatalf("connected rear headroom = %d, want 0", rear)
 	}
 }
 
