@@ -160,24 +160,38 @@ func (c *GunConn) read(b []byte) (n int, err error) {
 	}
 
 	for c.readRemaining == 0 {
-		var header [6]byte
-		if _, err = io.ReadFull(reader, header[:]); err != nil {
-			return 0, err
+		header, peekErr := reader.Peek(5)
+		if peekErr != nil {
+			return 0, peekErr
 		}
-		if header[0] != 0 || header[5] != 0x0A {
+		if header[0] != 0 {
 			return 0, E.New("v2ray gRPC lite: invalid frame header")
 		}
-
+		declared := binary.BigEndian.Uint32(header[1:5])
+		if declared == 0 {
+			_, _ = reader.Discard(5)
+			continue
+		}
+		header6, peekErr := reader.Peek(6)
+		if peekErr != nil {
+			return 0, peekErr
+		}
+		if header6[5] != 0x0A {
+			return 0, E.New("v2ray gRPC lite: invalid frame header")
+		}
+		if _, err = reader.Discard(6); err != nil {
+			return 0, err
+		}
 		dataLen, readErr := binary.ReadUvarint(reader)
 		if readErr != nil {
 			return 0, readErr
 		}
-		frameLen := 1 + uint64(varbin.UvarintLen(dataLen)) + dataLen
-		if frameLen != uint64(binary.BigEndian.Uint32(header[1:5])) {
-			return 0, E.New("v2ray gRPC lite: invalid frame length")
-		}
 		if dataLen > uint64(^uint(0)>>1) {
 			return 0, E.New("v2ray gRPC lite: frame is too large")
+		}
+		frameLen := 1 + uint64(varbin.UvarintLen(dataLen)) + dataLen
+		if frameLen != uint64(declared) {
+			return 0, E.New("v2ray gRPC lite: invalid frame length")
 		}
 		c.readRemaining = int(dataLen)
 	}
