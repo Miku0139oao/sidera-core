@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"math/rand"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -181,22 +182,37 @@ type utlsALPNWrapper struct {
 
 func (c *utlsALPNWrapper) HandshakeContext(ctx context.Context) error {
 	if len(c.nextProtocols) > 0 {
-		err := c.BuildHandshakeState()
+		err := c.applyNextProtos()
 		if err != nil {
 			return err
 		}
-		for _, extension := range c.Extensions {
-			if alpnExtension, isALPN := extension.(*utls.ALPNExtension); isALPN {
-				alpnExtension.AlpnProtocols = c.nextProtocols
-				err = c.BuildHandshakeState()
-				if err != nil {
-					return err
-				}
-				break
-			}
-		}
 	}
 	return c.UConn.HandshakeContext(ctx)
+}
+
+func (c *utlsALPNWrapper) applyNextProtos() error {
+	err := c.BuildHandshakeState()
+	if err != nil {
+		return err
+	}
+	c.Extensions = common.Filter(c.Extensions, func(extension utls.TLSExtension) bool {
+		switch extension := extension.(type) {
+		case *utls.ALPNExtension:
+			extension.AlpnProtocols = c.nextProtocols
+		case *utls.ApplicationSettingsExtension:
+			extension.SupportedProtocols = common.Filter(extension.SupportedProtocols, func(protocol string) bool {
+				return slices.Contains(c.nextProtocols, protocol)
+			})
+			return len(extension.SupportedProtocols) > 0
+		case *utls.ApplicationSettingsExtensionNew:
+			extension.SupportedProtocols = common.Filter(extension.SupportedProtocols, func(protocol string) bool {
+				return slices.Contains(c.nextProtocols, protocol)
+			})
+			return len(extension.SupportedProtocols) > 0
+		}
+		return true
+	})
+	return c.BuildHandshakeState()
 }
 
 func NewUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions) (Config, error) {
