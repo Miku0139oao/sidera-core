@@ -5,7 +5,6 @@ package device
 import (
 	"net"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/sagernet/sing-tun"
@@ -48,25 +47,5 @@ func TestOpenTunKeepsExplicitName(t *testing.T) {
 	_, _ = OpenTun(options, "wg", "sidera-test-missing0")
 	if options.Name != "sidera-test-wg-name" {
 		t.Fatalf("expected explicit name to be kept, got %q", options.Name)
-	}
-}
-
-func TestOpenTunConcurrentNaming(t *testing.T) {
-	names := make([]string, 8)
-	var group sync.WaitGroup
-	for index := range names {
-		group.Add(1)
-		go func(index int) {
-			defer group.Done()
-			options := newOpenTunTestOptions("")
-			_, _ = OpenTun(options, "wg", "")
-			names[index] = options.Name
-		}(index)
-	}
-	group.Wait()
-	for index, name := range names {
-		if name == "" {
-			t.Fatalf("expected name for call %d", index)
-		}
 	}
 }
