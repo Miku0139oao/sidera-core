@@ -34,9 +34,9 @@ func appendQUICVarint(b []byte, value uint64) []byte {
 
 // quicInitialClientHelloPacket builds a deterministic QUIC v1 Initial packet
 // carrying a single ClientHello handshake message with the given SNI.
-func quicInitialClientHelloPacket(t *testing.T, serverName string) []byte {
+func quicInitialClientHelloPacket(t *testing.T, serverName string, extraExtensions ...uint16) []byte {
 	t.Helper()
-	record := tlsClientHelloRecord(serverName, []uint16{tls.VersionTLS13})
+	record := tlsClientHelloRecordExt(serverName, []uint16{tls.VersionTLS13}, extraExtensions...)
 	handshake := record[5:]
 
 	plaintext := []byte{0x06, 0x00}
@@ -96,6 +96,36 @@ func TestQUICClientHelloKeepsReverseMappedDomain(t *testing.T) {
 			t.Parallel()
 			packet := quicInitialClientHelloPacket(t, tc.server)
 			metadata := adapter.InboundContext{Domain: "kept.example"}
+			err := sniff.QUICClientHello(context.Background(), &metadata, packet)
+			require.NoError(t, err)
+			require.Equal(t, C.ProtocolQUIC, metadata.Protocol)
+			require.Equal(t, tc.expected, metadata.Domain)
+		})
+	}
+}
+
+func TestQUICClientHelloECHPublicNameGuard(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		server   string
+		ech      bool
+		expected string
+	}{
+		{name: "ech-public-name", server: "public.example", ech: true, expected: "mapped.example"},
+		{name: "public-name-without-ech-extension", server: "public.example", ech: false, expected: "public.example"},
+		{name: "ech-different-sni", server: "other.example", ech: true, expected: "other.example"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var packet []byte
+			if tc.ech {
+				packet = quicInitialClientHelloPacket(t, tc.server, 0xfe0d)
+			} else {
+				packet = quicInitialClientHelloPacket(t, tc.server)
+			}
+			metadata := adapter.InboundContext{Domain: "mapped.example", ECHPublicName: "public.example"}
 			err := sniff.QUICClientHello(context.Background(), &metadata, packet)
 			require.NoError(t, err)
 			require.Equal(t, C.ProtocolQUIC, metadata.Protocol)
