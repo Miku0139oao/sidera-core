@@ -28,6 +28,19 @@ import (
 	"go4.org/netipx"
 )
 
+// endpointDevice is the subset of *device.Device that Endpoint drives for
+// pause, rebind and close. It is an interface so tests can inject a fake
+// device and observe calls.
+type endpointDevice interface {
+	Up() error
+	Down() error
+	BindUpdate() error
+	Close()
+	InputPackets(packets []*device.InputPacketRef) []*device.InputPacketRef
+}
+
+var _ endpointDevice = (*device.Device)(nil)
+
 type Endpoint struct {
 	options        EndpointOptions
 	peers          []peerConfig
@@ -35,12 +48,16 @@ type Endpoint struct {
 	allowedAddress []netip.Prefix
 	tunDevice      Device
 	returnDevice   *returnDeviceWrapper
-	device         *device.Device
+	device         endpointDevice
 	allowedIPs     *device.AllowedIPs
 	egressPool     *tun.UDPEgressPool
 	pause          pause.Manager
 	pauseCallback  *list.Element[pause.Callback]
 	stateAccess    sync.Mutex
+	// pauseUpdateDispatcher starts pause-driven state updates asynchronously.
+	// Tests may set it to join dispatched updates; nil dispatches on a new
+	// goroutine.
+	pauseUpdateDispatcher func(func())
 }
 
 func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
@@ -274,14 +291,22 @@ func (e *Endpoint) BindUpdate() error {
 func (e *Endpoint) onPauseUpdated(event int) {
 	switch event {
 	case pause.EventDevicePaused:
-		go e.updateDevicePause(true)
+		e.dispatchPauseUpdate(func() { e.updateDevicePause(true) })
 	case pause.EventDeviceWake:
-		go e.updateDevicePause(false)
+		e.dispatchPauseUpdate(func() { e.updateDevicePause(false) })
 	case pause.EventNetworkPause:
-		go e.updateNetworkPause(true)
+		e.dispatchPauseUpdate(func() { e.updateNetworkPause(true) })
 	case pause.EventNetworkWake:
-		go e.updateNetworkPause(false)
+		e.dispatchPauseUpdate(func() { e.updateNetworkPause(false) })
 	}
+}
+
+func (e *Endpoint) dispatchPauseUpdate(update func()) {
+	if e.pauseUpdateDispatcher != nil {
+		e.pauseUpdateDispatcher(update)
+		return
+	}
+	go update()
 }
 
 func (e *Endpoint) updateNetworkPause(paused bool) {
