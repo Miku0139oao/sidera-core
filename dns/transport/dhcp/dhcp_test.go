@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -302,7 +303,9 @@ func TestDHCPNotifyBindInterfaceUpdate(t *testing.T) {
 	transport := newTestDHCPTransport(manager)
 	transport.interfaceName = "eth0"
 	transport.lifecycleCtx, transport.lifecycleCancel = context.WithCancel(transport.ctx)
-	t.Cleanup(transport.lifecycleCancel)
+	t.Cleanup(func() {
+		require.NoError(t, transport.Close())
+	})
 	transport.bindInterface.Store(&control.Interface{Name: "eth0", Index: 1, Flags: net.FlagUp})
 
 	transport.notifyBindInterfaceUpdate([]control.Interface{{Name: "eth0", Index: 1, Flags: net.FlagUp}})
@@ -310,9 +313,16 @@ func TestDHCPNotifyBindInterfaceUpdate(t *testing.T) {
 	require.True(t, transport.updatedAt.IsZero())
 
 	transport.notifyBindInterfaceUpdate([]control.Interface{{Name: "eth0", Index: 2, Flags: net.FlagUp}})
-	require.ErrorContains(t, transport.lastError, "interface not found: eth0")
-	require.False(t, transport.updatedAt.IsZero())
 	require.Equal(t, 2, transport.bindInterface.Load().Index)
+	require.Eventually(t, func() bool {
+		transport.transportLock.RLock()
+		defer transport.transportLock.RUnlock()
+		return transport.lastError != nil && !transport.updatedAt.IsZero()
+	}, time.Second, 5*time.Millisecond, "changed interface must trigger an asynchronous DHCP update")
+	transport.transportLock.RLock()
+	lastError := transport.lastError
+	transport.transportLock.RUnlock()
+	require.ErrorContains(t, lastError, "interface not found: eth0")
 
 	transport.notifyBindInterfaceUpdate([]control.Interface{{Name: "eth0", Index: 2}})
 	require.Nil(t, transport.bindInterface.Load())
@@ -332,4 +342,182 @@ func TestDHCPCloseCancelsLifecycleAndUnregistersCallbacks(t *testing.T) {
 	require.ErrorIs(t, transport.lifecycleCtx.Err(), context.Canceled)
 	require.True(t, serverTransport.closed.Load())
 	require.Equal(t, []*list.Element[control.InterfaceUpdateCallback]{transport.interfaceUpdateCallback}, finder.unregistered)
+}
+
+// cacheUpdatingInterfaceFinder mirrors control.DefaultInterfaceFinder: a ByName
+// lookup for an interface missing from the cached slice refreshes the cache and
+// invokes the registered update callbacks synchronously before returning.
+type cacheUpdatingInterfaceFinder struct {
+	control.InterfaceFinder
+	access       sync.Mutex
+	cached       []control.Interface
+	available    []control.Interface
+	callbacks    []control.InterfaceUpdateCallback
+	updateCount  atomic.Int32
+	unregistered []*list.Element[control.InterfaceUpdateCallback]
+}
+
+func (f *cacheUpdatingInterfaceFinder) Update() error {
+	f.access.Lock()
+	interfaces := append([]control.Interface(nil), f.available...)
+	f.cached = interfaces
+	callbacks := append([]control.InterfaceUpdateCallback(nil), f.callbacks...)
+	f.access.Unlock()
+	f.updateCount.Add(1)
+	for _, callback := range callbacks {
+		callback(interfaces)
+	}
+	return nil
+}
+
+func (f *cacheUpdatingInterfaceFinder) InvalidateCache() {
+	f.access.Lock()
+	f.cached = nil
+	f.access.Unlock()
+}
+
+func (f *cacheUpdatingInterfaceFinder) Interfaces() []control.Interface {
+	f.access.Lock()
+	defer f.access.Unlock()
+	return append([]control.Interface(nil), f.cached...)
+}
+
+func (f *cacheUpdatingInterfaceFinder) ByName(name string) (*control.Interface, error) {
+	f.access.Lock()
+	for index := range f.cached {
+		if f.cached[index].Name == name {
+			iface := f.cached[index]
+			f.access.Unlock()
+			return &iface, nil
+		}
+	}
+	available := false
+	for index := range f.available {
+		if f.available[index].Name == name {
+			available = true
+			break
+		}
+	}
+	f.access.Unlock()
+	if !available {
+		return nil, errors.New("interface not found: " + name)
+	}
+	if err := f.Update(); err != nil {
+		return nil, err
+	}
+	f.access.Lock()
+	defer f.access.Unlock()
+	for index := range f.cached {
+		if f.cached[index].Name == name {
+			iface := f.cached[index]
+			return &iface, nil
+		}
+	}
+	return nil, errors.New("interface not found: " + name)
+}
+
+func (f *cacheUpdatingInterfaceFinder) RegisterInterfaceUpdateCallback(callback control.InterfaceUpdateCallback) *list.Element[control.InterfaceUpdateCallback] {
+	f.access.Lock()
+	defer f.access.Unlock()
+	f.callbacks = append(f.callbacks, callback)
+	return &list.Element[control.InterfaceUpdateCallback]{Value: callback}
+}
+
+func (f *cacheUpdatingInterfaceFinder) UnregisterInterfaceUpdateCallback(element *list.Element[control.InterfaceUpdateCallback]) {
+	f.access.Lock()
+	defer f.access.Unlock()
+	f.unregistered = append(f.unregistered, element)
+}
+
+func TestDHCPBindInterfaceCallbackDuringLockedLookupDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+	eth0 := control.Interface{
+		Name:         "eth0",
+		Index:        2,
+		Flags:        net.FlagUp,
+		HardwareAddr: net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+	}
+	finder := &cacheUpdatingInterfaceFinder{available: []control.Interface{eth0}}
+	manager := &stubDHCPNetworkManager{interfaceFinder: finder}
+	transport := newTestDHCPTransport(manager)
+	transport.interfaceName = "eth0"
+	transport.lifecycleCtx, transport.lifecycleCancel = context.WithCancel(transport.ctx)
+	var fetchCount atomic.Int32
+	transport.fetchServersHook = func(ctx context.Context, iface *control.Interface) error {
+		if iface == nil || iface.Name != eth0.Name {
+			return errors.New("unexpected interface")
+		}
+		fetchCount.Add(1)
+		return transport.recreateServers(ctx, iface, &dhcpv4.DHCPv4{
+			Options: dhcpv4.Options{
+				uint8(dhcpv4.OptionDomainNameServer): []byte{192, 0, 2, 53},
+			},
+		})
+	}
+	transport.interfaceUpdateCallback = finder.RegisterInterfaceUpdateCallback(transport.notifyBindInterfaceUpdate)
+	t.Cleanup(func() {
+		closed := make(chan error, 1)
+		go func() {
+			closed <- transport.Close()
+		}()
+		select {
+		case err := <-closed:
+			require.NoError(t, err)
+			require.Len(t, finder.unregistered, 1)
+		case <-time.After(5 * time.Second):
+			t.Error("transport.Close blocked after InterfaceFinder callback")
+		}
+	})
+	expectedServers := []M.Socksaddr{M.SocksaddrFrom(netip.MustParseAddr("192.0.2.53"), 53)}
+
+	// The finder cache starts empty, so the ByName lookup inside fetch refreshes
+	// the cache and fires notifyBindInterfaceUpdate synchronously while fetch
+	// still holds the write lock. That callback must neither wait for nor
+	// reacquire the transport lock on the calling goroutine.
+	fetchDone := make(chan error, 1)
+	go func() {
+		fetchDone <- transport.fetch()
+	}()
+	select {
+	case err := <-fetchDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("dhcp fetch deadlocked while InterfaceFinder callback re-entered the transport lock")
+	}
+	require.EqualValues(t, 1, finder.updateCount.Load())
+
+	// The callback-triggered refresh runs asynchronously after fetch released the lock.
+	require.Eventually(t, func() bool {
+		return fetchCount.Load() >= 2
+	}, 5*time.Second, 5*time.Millisecond, "interface update must refresh DHCP servers asynchronously")
+	transport.transportLock.Lock()
+	lastError := transport.lastError
+	servers := transport.servers
+	serverTransports := transport.serverTransports
+	updatedAt := transport.updatedAt
+	transport.updatedAt = time.Now().Add(-C.DHCPTTL - time.Second)
+	transport.transportLock.Unlock()
+	require.Nil(t, lastError)
+	require.Equal(t, expectedServers, servers)
+	require.Len(t, serverTransports, 1)
+	require.False(t, updatedAt.IsZero())
+	require.Equal(t, eth0.Name, transport.bindInterface.Load().Name)
+	require.Equal(t, eth0.Index, transport.bindInterface.Load().Index)
+
+	// A stale refresh that hits the same finder cache miss on a locked ByName
+	// lookup must complete as well.
+	finder.InvalidateCache()
+	transport.startRefreshForce()
+	require.Eventually(t, func() bool {
+		return fetchCount.Load() >= 3
+	}, 5*time.Second, 5*time.Millisecond, "DHCP refresh must complete without deadlocking on the InterfaceFinder callback")
+	transport.transportLock.Lock()
+	lastError = transport.lastError
+	servers = transport.servers
+	updatedAt = transport.updatedAt
+	transport.transportLock.Unlock()
+	require.Nil(t, lastError)
+	require.Equal(t, expectedServers, servers)
+	require.False(t, updatedAt.IsZero())
+	require.EqualValues(t, 2, finder.updateCount.Load())
 }

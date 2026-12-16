@@ -56,6 +56,8 @@ type Transport struct {
 	interfaceCallback       *list.Element[tun.DefaultInterfaceUpdateCallback]
 	interfaceUpdateCallback *list.Element[control.InterfaceUpdateCallback]
 	bindInterface           atomic.Pointer[control.Interface]
+	updateAccess            sync.Mutex
+	updateCancel            context.CancelFunc
 	transportLock           sync.RWMutex
 	updatedAt               time.Time
 	lastError               error
@@ -66,6 +68,8 @@ type Transport struct {
 	ndots                   int
 	attempts                int
 	optional                bool
+	// fetchServersHook replaces the DHCP exchange in tests.
+	fetchServersHook func(ctx context.Context, iface *control.Interface) error
 }
 
 func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, options option.DHCPDNSServerOptions) (adapter.DNSTransport, error) {
@@ -139,9 +143,23 @@ func (t *Transport) lifecycleContext() context.Context {
 	return t.lifecycleCtx
 }
 
+func (t *Transport) baseContext() context.Context {
+	if lifecycleCtx := t.lifecycleContext(); lifecycleCtx != nil {
+		return lifecycleCtx
+	}
+	return t.ctx
+}
+
 func (t *Transport) Close() error {
 	if t.lifecycleCancel != nil {
 		t.lifecycleCancel()
+	}
+	t.updateAccess.Lock()
+	updateCancel := t.updateCancel
+	t.updateCancel = nil
+	t.updateAccess.Unlock()
+	if updateCancel != nil {
+		updateCancel()
 	}
 	if t.interfaceCallback != nil {
 		if interfaceMonitor := t.networkManager.InterfaceMonitor(); interfaceMonitor != nil {
@@ -280,7 +298,7 @@ func (t *Transport) fetch() error {
 	} else if time.Since(t.updatedAt) < C.DHCPTTL {
 		return nil
 	}
-	return t.updateServers()
+	return t.updateServers(t.baseContext())
 }
 
 func (t *Transport) startRefresh() {
@@ -312,7 +330,7 @@ func (t *Transport) startRefresh0(force bool) {
 		if t.lastError == nil && time.Since(t.updatedAt) < C.DHCPTTL {
 			return
 		}
-		err := t.updateServers()
+		err := t.updateServers(lifecycleCtx)
 		if err != nil && lifecycleCtx.Err() == nil {
 			if errors.Is(err, errInterfaceIsCellular) && t.optional {
 				t.logger.Debug(E.Cause(err, "dhcp: refresh DNS servers"))
@@ -364,22 +382,22 @@ func (t *Transport) storeFailure(err error) {
 	t.updatedAt = time.Now()
 }
 
-func (t *Transport) updateServers() error {
-	lifecycleCtx := t.lifecycleContext()
-	if lifecycleCtx == nil {
-		lifecycleCtx = t.ctx
-	}
+func (t *Transport) updateServers(ctx context.Context) error {
 	iface, err := t.fetchInterface()
 	if err != nil {
 		t.storeFailure(err)
 		return E.Cause(err, "prepare interface")
 	}
 	t.logger.Info("dhcp: query DNS servers on ", iface.Name)
-	fetchCtx, cancel := context.WithTimeout(lifecycleCtx, C.DHCPTimeout)
-	err = t.fetchServers0(fetchCtx, iface)
+	fetchCtx, cancel := context.WithTimeout(ctx, C.DHCPTimeout)
+	fetchServers := t.fetchServers0
+	if t.fetchServersHook != nil {
+		fetchServers = t.fetchServersHook
+	}
+	err = fetchServers(fetchCtx, iface)
 	cancel()
 	if err != nil {
-		if lifecycleCtx.Err() != nil {
+		if ctx.Err() != nil {
 			return err
 		}
 		t.storeFailure(err)
@@ -403,7 +421,7 @@ func (t *Transport) notifyBindInterfaceUpdate(interfaces []control.Interface) {
 	if bindInterfaceIndex != -1 {
 		bindInterface = &interfaces[bindInterfaceIndex]
 	}
-	t.transportLock.Lock()
+	t.updateAccess.Lock()
 	previous := t.bindInterface.Load()
 	var changed bool
 	if previous == nil || bindInterface == nil {
@@ -414,29 +432,48 @@ func (t *Transport) notifyBindInterfaceUpdate(interfaces []control.Interface) {
 	if changed {
 		t.bindInterface.Store(bindInterface)
 	}
-	t.transportLock.Unlock()
-	lifecycleCtx := t.lifecycleContext()
-	if changed && (lifecycleCtx == nil || lifecycleCtx.Err() == nil) {
+	t.updateAccess.Unlock()
+	if changed {
 		t.interfaceUpdated(bindInterface, 0)
 	}
 }
 
 func (t *Transport) interfaceUpdated(defaultInterface *control.Interface, flags int) {
-	t.transportLock.Lock()
-	t.updatedAt = time.Time{}
-	t.lastError = nil
-	t.servers = nil
-	t.search = nil
-	t.closeServerTransports()
-	err := t.updateServers()
-	t.transportLock.Unlock()
-	if err != nil {
+	lifecycleCtx := t.lifecycleContext()
+	if lifecycleCtx == nil || lifecycleCtx.Err() != nil {
+		return
+	}
+	updateContext, updateCancel := context.WithCancel(lifecycleCtx)
+	t.updateAccess.Lock()
+	previousCancel := t.updateCancel
+	t.updateCancel = updateCancel
+	t.updateAccess.Unlock()
+	if previousCancel != nil {
+		previousCancel()
+	}
+	go func() {
+		defer updateCancel()
+		t.transportLock.Lock()
+		if updateContext.Err() != nil {
+			t.transportLock.Unlock()
+			return
+		}
+		t.updatedAt = time.Time{}
+		t.lastError = nil
+		t.servers = nil
+		t.search = nil
+		t.closeServerTransports()
+		err := t.updateServers(updateContext)
+		t.transportLock.Unlock()
+		if err == nil || updateContext.Err() != nil {
+			return
+		}
 		if errors.Is(err, errInterfaceIsCellular) && t.optional {
 			t.logger.Debug(E.Cause(errInterfaceIsCellular, "dhcp: update DNS servers"))
 		} else {
 			t.logger.Error("dhcp: update DNS servers: ", err)
 		}
-	}
+	}()
 }
 
 func (t *Transport) fetchServers0(ctx context.Context, iface *control.Interface) error {
