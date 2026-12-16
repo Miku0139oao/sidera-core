@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/ntp"
+	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 	tailscaleroot "github.com/sagernet/tailscale"
@@ -120,15 +122,16 @@ type Endpoint struct {
 	sshServerInstance *tailssh.Server
 	sshServerOptions  *option.TailscaleSSHServerOptions
 
-	systemInterface     bool
-	systemInterfaceName string
-	systemInterfaceMTU  uint32
-	keyAuth             bool
-	serverStarted       bool
-	started             atomic.Bool
-	systemTun           tun.Tun
-	systemDialer        *dialer.DefaultDialer
-	fallbackTCPCloser   func()
+	systemInterface         bool
+	systemInterfaceName     string
+	systemInterfaceMTU      uint32
+	keyAuth                 bool
+	serverStarted           bool
+	started                 atomic.Bool
+	systemTun               tun.Tun
+	systemDialer            *dialer.DefaultDialer
+	fallbackTCPCloser       func()
+	interfaceUpdateCallback *list.Element[control.InterfaceUpdateCallback]
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TailscaleEndpointOptions) (adapter.Endpoint, error) {
@@ -274,8 +277,11 @@ func (t *Endpoint) start() error {
 		if err != nil {
 			return err
 		}
+	}
+	if t.network.InterfaceMonitor() != nil {
+		interfaceFinder := t.network.InterfaceFinder()
 		netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
-			return common.Map(t.network.InterfaceFinder().Interfaces(), func(it control.Interface) netmon.Interface {
+			return common.Map(interfaceFinder.Interfaces(), func(it control.Interface) netmon.Interface {
 				return netmon.Interface{
 					Interface: &net.Interface{
 						Index:        it.Index,
@@ -402,6 +408,23 @@ func (t *Endpoint) postStart() error {
 		return err
 	}
 	t.serverStarted = true
+	if t.network.InterfaceMonitor() != nil {
+		netMon, loaded := t.server.Sys().NetMon.GetOK()
+		if loaded && netMon != nil {
+			interfaceFinder := t.network.InterfaceFinder()
+			var interfacesAccess sync.Mutex
+			lastInterfaces := interfaceFinder.Interfaces()
+			t.interfaceUpdateCallback = interfaceFinder.RegisterInterfaceUpdateCallback(func(interfaces []control.Interface) {
+				interfacesAccess.Lock()
+				changed := !slices.EqualFunc(lastInterfaces, interfaces, control.Interface.Equals)
+				lastInterfaces = interfaces
+				interfacesAccess.Unlock()
+				if changed {
+					netMon.Poll()
+				}
+			})
+		}
+	}
 	if t.fallbackTCPCloser == nil {
 		t.fallbackTCPCloser = t.server.RegisterFallbackTCPHandler(func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool) {
 			return func(conn net.Conn) {
@@ -684,6 +707,10 @@ func (t *Endpoint) Close() error {
 	if t.serverStarted {
 		err = common.Close(common.PtrOrNil(t.server))
 		t.serverStarted = false
+	}
+	if t.interfaceUpdateCallback != nil {
+		t.network.InterfaceFinder().UnregisterInterfaceUpdateCallback(t.interfaceUpdateCallback)
+		t.interfaceUpdateCallback = nil
 	}
 	netmon.RegisterInterfaceGetter(nil)
 	netns.SetControlFunc(nil)
