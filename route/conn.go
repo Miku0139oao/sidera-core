@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -225,6 +226,36 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 	}()
 }
 
+// packetRejectDrainTimeout controls how long a rejected packet connection is
+// drained before its failure is reported. It mirrors Xray's DropUDP inactivity
+// window and is a variable so tests can shorten it.
+var packetRejectDrainTimeout = func() time.Duration {
+	return time.Duration(30+rand.IntN(60)) * time.Second
+}
+
+// drainRejectedPacketConnection drains the inbound packet connection until it
+// stays idle for packetRejectDrainTimeout. An outbound returning
+// adapter.ErrPacketConnectionRejected deliberately dropped this flow (for
+// example VLESS Vision rejecting UDP/443), and draining first keeps shared
+// inbound packet connections from being torn down while the peer is still
+// sending packets.
+func drainRejectedPacketConnection(ctx context.Context, conn N.PacketConn) {
+	timeout := packetRejectDrainTimeout()
+	dropCtx, dropConn := canceler.NewPacketConn(ctx, conn, timeout)
+	stop := context.AfterFunc(dropCtx, func() {
+		conn.SetReadDeadline(time.Now())
+	})
+	defer stop()
+	for {
+		buffer := buf.NewPacket()
+		_, err := dropConn.ReadPacket(buffer)
+		buffer.Release()
+		if err != nil {
+			break
+		}
+	}
+}
+
 func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	operationCtx, operation, loaded := m.beginOperation(ctx)
 	if !loaded {
@@ -268,6 +299,12 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
 			err = E.Cause(err, "open packet connection to ", remoteString, dialerString)
+			if errors.Is(err, adapter.ErrPacketConnectionRejected) {
+				drainRejectedPacketConnection(ctx, conn)
+				N.CloseOnHandshakeFailure(conn, onClose, err)
+				m.logger.DebugContext(ctx, err)
+				return
+			}
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			m.logger.ErrorContext(ctx, err)
 			return
@@ -291,6 +328,12 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
 			err = E.Cause(err, "listen packet connection using ", dialerString)
+			if errors.Is(err, adapter.ErrPacketConnectionRejected) {
+				drainRejectedPacketConnection(ctx, conn)
+				N.CloseOnHandshakeFailure(conn, onClose, err)
+				m.logger.DebugContext(ctx, err)
+				return
+			}
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			m.logger.ErrorContext(ctx, err)
 			return
