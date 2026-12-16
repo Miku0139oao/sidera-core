@@ -282,6 +282,9 @@ func dumpSocketDiag(family, protocol uint8, source netip.AddrPort, destination n
 }
 
 func dumpSocketDiagFamily(family, protocol uint8, source netip.AddrPort, destination netip.AddrPort) (inode, uid uint32, err error) {
+	// Parsed entries carry unmapped addresses, so compare against unmapped ports.
+	source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
+	destination = netip.AddrPortFrom(destination.Addr().Unmap(), destination.Port())
 	fd, err := openSocketDiag()
 	if err != nil {
 		return 0, 0, E.Cause(err, "dial netlink")
