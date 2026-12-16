@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
+	"os"
 	"testing"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
@@ -131,5 +132,27 @@ func TestQUICClientHelloECHPublicNameGuard(t *testing.T) {
 			require.Equal(t, C.ProtocolQUIC, metadata.Protocol)
 			require.Equal(t, tc.expected, metadata.Domain)
 		})
+	}
+}
+
+func TestQUICClientHelloRejectsOversizedPacketLength(t *testing.T) {
+	t.Parallel()
+	prefix := []byte{0xc0}
+	prefix = binary.BigEndian.AppendUint32(prefix, qtls.Version1)
+	prefix = append(prefix, 8)
+	prefix = append(prefix, 1, 2, 3, 4, 5, 6, 7, 8)
+	prefix = append(prefix, 0) // source connection ID length
+	prefix = append(prefix, 0) // token length
+	cases := map[string][]byte{
+		"uint32-max": {0xc0, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff},
+		"uint62-max": {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+	}
+	for name, length := range cases {
+		packet := append(append([]byte(nil), prefix...), length...)
+		packet = append(packet, make([]byte, 32)...)
+		var metadata adapter.InboundContext
+		err := sniff.QUICClientHello(context.Background(), &metadata, packet)
+		require.ErrorIs(t, err, os.ErrInvalid, name)
+		require.Empty(t, metadata.Protocol, name)
 	}
 }

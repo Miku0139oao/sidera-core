@@ -85,7 +85,7 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 	}
 
 	hdrLen := int(reader.Size()) - reader.Len()
-	if hdrLen+int(packetLen) > len(packet) {
+	if packetLen > uint64(len(packet)-hdrLen) {
 		return os.ErrInvalid
 	}
 

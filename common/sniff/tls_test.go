@@ -227,6 +227,46 @@ func TestTLSClientHelloSupportedVersions(t *testing.T) {
 	}
 }
 
+func TestTLSClientHelloMultiRecord(t *testing.T) {
+	t.Parallel()
+	hello := tlsClientHelloRecord("www.example.com", []uint16{tls.VersionTLS13})
+	payload := hello[5:]
+	split := len(payload) / 2
+	record1 := append([]byte{0x16, 0x03, 0x01}, be16(split)...)
+	record1 = append(record1, payload[:split]...)
+	record2 := append([]byte{0x16, 0x03, 0x01}, be16(len(payload)-split)...)
+	record2 = append(record2, payload[split:]...)
+
+	var metadata adapter.InboundContext
+	err := sniff.TLSClientHello(context.Background(), &metadata, bytes.NewReader(record1))
+	require.ErrorIs(t, err, sniff.ErrNeedMoreData)
+	require.Empty(t, metadata.Protocol)
+	require.Empty(t, metadata.Domain)
+
+	var combined adapter.InboundContext
+	err = sniff.TLSClientHello(context.Background(), &combined, bytes.NewReader(append(append([]byte(nil), record1...), record2...)))
+	require.NoError(t, err)
+	require.Equal(t, C.ProtocolTLS, combined.Protocol)
+	require.Equal(t, "www.example.com", combined.Domain)
+
+	conn := &chunkConn{chunks: [][]byte{record1, record2}}
+	sniffBuffer := buf.NewPacket()
+	t.Cleanup(sniffBuffer.Release)
+	var peeked adapter.InboundContext
+	err = sniff.PeekStream(
+		context.Background(),
+		&peeked,
+		conn,
+		nil,
+		sniffBuffer,
+		time.Second,
+		sniff.TLSClientHello,
+	)
+	require.NoError(t, err)
+	require.Equal(t, C.ProtocolTLS, peeked.Protocol)
+	require.Equal(t, "www.example.com", peeked.Domain)
+}
+
 func TestTLSClientHelloTruncatedNeedsMoreData(t *testing.T) {
 	t.Parallel()
 	hello := tlsClientHelloRecord("www.example.com", []uint16{tls.VersionTLS13})
