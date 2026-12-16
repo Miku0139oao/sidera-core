@@ -56,12 +56,50 @@ func NewManager(logger logger.ContextLogger, registry adapter.OutboundRegistry, 
 	return manager
 }
 
-func (m *Manager) Initialize(defaultOutboundFallback func() (adapter.Outbound, error)) {
+func (m *Manager) Initialize(defaultOutboundFallback func() (adapter.Outbound, error)) error {
+	// store the closure for compatibility with Start's existing safety-net branch
 	m.access.Lock()
-	if !m.closing && !m.closed {
-		m.defaultOutboundFallback = defaultOutboundFallback
+	if m.closing || m.closed {
+		m.access.Unlock()
+		return os.ErrClosed
 	}
+	m.defaultOutboundFallback = defaultOutboundFallback
+	defaultTag := m.defaultTag
+	needDefault := m.defaultOutbound == nil
 	m.access.Unlock()
+	if needDefault {
+		var (
+			created           adapter.Outbound
+			err               error
+			createdIsFallback bool
+		)
+		if defaultTag != "" {
+			var loaded bool
+			if m.endpoint == nil {
+				return E.New("default outbound not found: ", defaultTag)
+			}
+			created, loaded = m.endpoint.Get(defaultTag)
+			if !loaded {
+				return E.New("default outbound not found: ", defaultTag)
+			}
+		} else {
+			created, err = defaultOutboundFallback()
+			if err != nil {
+				return E.Cause(err, "create direct outbound for fallback")
+			}
+			createdIsFallback = true
+		}
+		m.access.Lock()
+		if m.defaultOutbound == nil {
+			if createdIsFallback {
+				m.outbounds = append(m.outbounds, created)
+				m.outboundByTag[created.Tag()] = created
+			}
+			m.defaultOutbound = created
+		}
+		m.access.Unlock()
+	}
+	return nil
 }
 
 func (m *Manager) Start(stage adapter.StartStage) error {

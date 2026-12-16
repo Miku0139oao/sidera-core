@@ -3,6 +3,7 @@ package rule
 import (
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -145,4 +146,36 @@ func TestRuleSetItemRestartKeepsBalancedRefs(t *testing.T) {
 
 	require.NoError(t, item.Close())
 	require.Zero(t, firstSet.RefCount())
+}
+
+func TestRuleSetItemMatchWithConcurrentClose(t *testing.T) {
+	t.Parallel()
+	firstSet := &countingRuleSet{name: "first"}
+	item := NewRuleSetItem(&ruleSetItemTestRouter{
+		ruleSets: map[string]adapter.RuleSet{"first": firstSet},
+	}, []string{"first"}, false, false)
+	require.NoError(t, item.Start())
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			metadata := &adapter.InboundContext{}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				item.Match(metadata)
+				item.ContainsDestinationIPCIDRRule()
+			}
+		}()
+	}
+	require.NoError(t, item.Close())
+	require.NoError(t, item.Close())
+	require.Zero(t, firstSet.RefCount())
+	close(stop)
+	wg.Wait()
 }

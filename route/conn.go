@@ -192,12 +192,13 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		}
 		remoteConn = spoofConn
 	}
-	serverFirst := sniff.Skip(&metadata)
 	var handshakeDone atomic.Bool
-	if m.kickWriteHandshake(ctx, conn, remoteConn, serverFirst, false, &handshakeDone, onClose) {
+	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &handshakeDone, onClose); closed {
 		return
 	}
-	if m.kickWriteHandshake(ctx, remoteConn, conn, serverFirst, true, &handshakeDone, onClose) {
+	waitPayload := !sniff.Skip(&metadata) && !E.IsTimeout(metadata.SniffError)
+	closed, sourceEOF := m.kickWriteHandshake(ctx, conn, remoteConn, waitPayload, false, &handshakeDone, onClose)
+	if closed {
 		return
 	}
 	relayState := &connectionRelayState{onClose: onClose}
@@ -212,7 +213,11 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 	operation.transferTo(relay)
 	go func() {
 		defer relay.Done()
-		m.connectionCopy(ctx, conn, remoteConn, false, relayState)
+		if sourceEOF {
+			m.finishConnectionCopy(ctx, conn, remoteConn, nil, false, relayState)
+		} else {
+			m.connectionCopy(ctx, conn, remoteConn, false, relayState)
+		}
 	}()
 	go func() {
 		defer relay.Done()
@@ -481,6 +486,10 @@ func (s *connectionRelayState) finish(source net.Conn, destination net.Conn) {
 
 func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, state *connectionRelayState) {
 	_, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
+	m.finishConnectionCopy(ctx, source, destination, err, direction, state)
+}
+
+func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net.Conn, destination net.Conn, err error, direction bool, state *connectionRelayState) {
 	if err != nil {
 		state.record(err)
 		common.Close(source, destination)
@@ -631,49 +640,60 @@ func copyPacketExactSession(destination N.PacketWriter, source N.PacketReader, o
 	}
 }
 
-func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, serverFirst bool, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) bool {
+func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) (bool, bool) {
 	if !N.NeedHandshakeForWrite(destination) {
-		return false
+		return false, false
 	}
+	sourceReader, readCounters := N.UnwrapCountReader(source, nil)
+	destinationWriter, writeCounters := N.UnwrapCountWriter(destination, nil)
 	var (
-		err          error
-		wrotePayload bool
+		payload   *buf.Buffer
+		sourceEOF bool
+		err       error
 	)
-	if serverFirst {
-		_ = destination.SetWriteDeadline(time.Now().Add(C.ReadPayloadTimeout))
-		_, err = destination.Write(nil)
-		_ = destination.SetWriteDeadline(time.Time{})
-	} else {
-		var cachedBuffer *buf.Buffer
-		sourceReader, readCounters := N.UnwrapCountReader(source, nil)
-		destinationWriter, writeCounters := N.UnwrapCountWriter(destination, nil)
-		if cachedReader, ok := sourceReader.(N.CachedReader); ok {
-			cachedBuffer = cachedReader.ReadCached()
+	if cachedReader, ok := sourceReader.(N.CachedReader); ok {
+		payload = cachedReader.ReadCached()
+	}
+	if payload == nil && waitPayload && source.SetReadDeadline(time.Now().Add(C.ReadPayloadTimeout)) == nil {
+		sourceReader, readCounters = N.UnwrapCountReader(source, nil)
+		payload = buf.NewPacket()
+		_, err = payload.ReadOnceFrom(sourceReader)
+		_ = source.SetReadDeadline(time.Time{})
+		if errors.Is(err, io.EOF) {
+			sourceEOF = true
+			err = nil
+		} else if E.IsTimeout(err) {
+			err = nil
+		} else if err != nil {
+			err = E.Cause(err, "read payload")
 		}
-		if cachedBuffer != nil {
-			wrotePayload = true
-			dataLen := cachedBuffer.Len()
-			_, err = destinationWriter.Write(cachedBuffer.Bytes())
-			cachedBuffer.Release()
-			if err == nil {
-				for _, counter := range readCounters {
-					counter(int64(dataLen))
-				}
-				for _, counter := range writeCounters {
-					counter(int64(dataLen))
-				}
+		if err != nil || payload.IsEmpty() {
+			payload.Release()
+			payload = nil
+		}
+	}
+	switch {
+	case err != nil:
+	case payload != nil:
+		dataLen := payload.Len()
+		_, err = destinationWriter.Write(payload.Bytes())
+		payload.Release()
+		if err == nil {
+			for _, counter := range readCounters {
+				counter(int64(dataLen))
 			}
-		} else {
-			_ = destination.SetWriteDeadline(time.Now().Add(C.ReadPayloadTimeout))
-			_, err = destinationWriter.Write(nil)
-			_ = destination.SetWriteDeadline(time.Time{})
+			for _, counter := range writeCounters {
+				counter(int64(dataLen))
+			}
+			return false, sourceEOF
 		}
-	}
-	if err == nil {
-		return false
-	}
-	if !wrotePayload && (E.IsMulti(err, os.ErrInvalid, context.DeadlineExceeded, io.EOF) || E.IsTimeout(err)) {
-		return false
+	default:
+		_ = destination.SetWriteDeadline(time.Now().Add(C.ReadPayloadTimeout))
+		_, err = destinationWriter.Write(nil)
+		_ = destination.SetWriteDeadline(time.Time{})
+		if err == nil || E.IsMulti(err, os.ErrInvalid, context.DeadlineExceeded, io.EOF) || E.IsTimeout(err) {
+			return false, sourceEOF
+		}
 	}
 	if !done.Swap(true) {
 		if onClose != nil {
@@ -686,7 +706,7 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 	} else {
 		m.logger.ErrorContext(ctx, "connection download handshake: ", err)
 	}
-	return true
+	return true, false
 }
 
 func (m *ConnectionManager) packetConnectionCopy(ctx context.Context, source N.PacketReader, destination N.PacketWriter, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
