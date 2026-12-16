@@ -45,7 +45,7 @@ func TestTruncateDNSMessageHeadroom(t *testing.T) {
 func TestTruncateDNSMessageTruncatesOversize(t *testing.T) {
 	request := testTruncateRequest()
 	response := testAResponse(request, 300)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		response.Answer = append(response.Answer, &mDNS.A{
 			Hdr: mDNS.RR_Header{
 				Name:   response.Question[0].Name,
