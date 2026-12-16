@@ -108,7 +108,7 @@ func (b *backendLinux) start() error {
 			b.writeBuffers[i] = make([]byte, b.writeHeadroom+maxPacketLength)
 		}
 	}
-	inet6Active, err := setupBridgeNetfilter(b.logger, b.nftTableName, b.tunName, b.inet6Port.IsValid())
+	inet6Active, err := setupBridgeNetfilter(b.logger, b.nftTableName, b.tunName, b.inet4Port, b.inet6Port)
 	if err != nil {
 		return E.Cause(err, "set up bridge netfilter")
 	}
@@ -402,11 +402,12 @@ func (b *backendLinux) syncEgress() {
 		return
 	}
 	for _, family := range activeBridgeFamilies(b.inet6Port) {
-		b.syncEgressFamily(family, link.Attrs().Index)
+		b.syncEgressFamily(family, link)
 	}
 }
 
-func (b *backendLinux) syncEgressFamily(family int, linkIndex int) {
+func (b *backendLinux) syncEgressFamily(family int, link netlink.Link) {
+	linkIndex := link.Attrs().Index
 	connected, err := netlink.RouteListFiltered(family, &netlink.Route{
 		LinkIndex: linkIndex,
 		Table:     unix.RT_TABLE_MAIN,
@@ -429,7 +430,7 @@ func (b *backendLinux) syncEgressFamily(family int, linkIndex int) {
 			Table:     b.routeTable,
 			Dst:       defaultDestination(family),
 		}
-		if len(resolved[0].Gw) > 0 {
+		if len(resolved[0].Gw) > 0 && !isLinkAddress(link, family, resolved[0].Gw) {
 			defaultRoute.Gw = resolved[0].Gw
 		}
 		err = netlink.RouteReplace(defaultRoute)
