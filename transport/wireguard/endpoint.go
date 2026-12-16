@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/Miku0139oao/sidera-core/common/dialer"
@@ -39,6 +40,7 @@ type Endpoint struct {
 	egressPool     *tun.UDPEgressPool
 	pause          pause.Manager
 	pauseCallback  *list.Element[pause.Callback]
+	stateAccess    sync.Mutex
 }
 
 func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
@@ -242,6 +244,8 @@ func (e *Endpoint) Close() error {
 		e.egressPool.Close()
 		e.egressPool = nil
 	}
+	e.stateAccess.Lock()
+	defer e.stateAccess.Unlock()
 	if e.device != nil {
 		e.device.Down()
 		e.device.Close()
@@ -259,7 +263,9 @@ func (e *Endpoint) Lookup(address netip.Addr) *device.Peer {
 }
 
 func (e *Endpoint) BindUpdate() error {
-	if e.device == nil {
+	e.stateAccess.Lock()
+	defer e.stateAccess.Unlock()
+	if e.device == nil || e.pause != nil && e.pause.IsNetworkPaused() {
 		return nil
 	}
 	return e.device.BindUpdate()
@@ -267,9 +273,39 @@ func (e *Endpoint) BindUpdate() error {
 
 func (e *Endpoint) onPauseUpdated(event int) {
 	switch event {
-	case pause.EventDevicePaused, pause.EventNetworkPause:
+	case pause.EventDevicePaused:
+		go e.updateDevicePause(true)
+	case pause.EventDeviceWake:
+		go e.updateDevicePause(false)
+	case pause.EventNetworkPause:
+		go e.updateNetworkPause(true)
+	case pause.EventNetworkWake:
+		go e.updateNetworkPause(false)
+	}
+}
+
+func (e *Endpoint) updateNetworkPause(paused bool) {
+	e.stateAccess.Lock()
+	defer e.stateAccess.Unlock()
+	if e.device == nil || paused != e.pause.IsNetworkPaused() {
+		return
+	}
+	if paused {
 		e.device.Down()
-	case pause.EventDeviceWake, pause.EventNetworkWake:
+	} else {
+		e.device.Up()
+	}
+}
+
+func (e *Endpoint) updateDevicePause(paused bool) {
+	e.stateAccess.Lock()
+	defer e.stateAccess.Unlock()
+	if e.device == nil || paused != e.pause.IsDevicePaused() {
+		return
+	}
+	if paused {
+		e.device.Down()
+	} else {
 		e.device.Up()
 	}
 }
