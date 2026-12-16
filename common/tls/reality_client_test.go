@@ -187,6 +187,102 @@ func TestRealityCloseWritePreservesResponseAfterEOF(t *testing.T) {
 	}
 }
 
+func TestRealityVerifierUsesConfiguredTimeAndRootPool(t *testing.T) {
+	fixedTime := time.Now().Add(24 * time.Hour).Truncate(time.Second)
+	rootPublicKey, rootPrivateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "reality test root"},
+		NotBefore:             fixedTime.Add(-48 * time.Hour),
+		NotAfter:              fixedTime.Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	rootDER, err := x509.CreateCertificate(rand.Reader, rootTemplate, rootTemplate, rootPublicKey, rootPrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootCertificate, err := x509.ParseCertificate(rootDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafPublicKey, leafPrivateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "decoy.example"},
+		DNSNames:     []string{"decoy.example"},
+		NotBefore:    fixedTime.Add(-time.Hour),
+		NotAfter:     fixedTime.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, rootCertificate, leafPublicKey, rootPrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootPool := x509.NewCertPool()
+	rootPool.AddCert(rootCertificate)
+	decoyAuthKey := make([]byte, 32)
+	for index := range decoyAuthKey {
+		decoyAuthKey[index] = 0x5a
+	}
+
+	handshake := func(t *testing.T, rootCAs *x509.CertPool, currentTime time.Time) (*realityVerifier, error) {
+		t.Helper()
+		clientSide, serverSide := net.Pipe()
+		deadline := time.Now().Add(5 * time.Second)
+		_ = clientSide.SetDeadline(deadline)
+		_ = serverSide.SetDeadline(deadline)
+		serverResult := make(chan error, 1)
+		go func() {
+			serverTLS := utls.Server(serverSide, &utls.Config{
+				Certificates:           []utls.Certificate{{Certificate: [][]byte{leafDER}, PrivateKey: leafPrivateKey}},
+				SessionTicketsDisabled: true,
+			})
+			handshakeErr := serverTLS.Handshake()
+			_ = serverTLS.Close()
+			serverResult <- handshakeErr
+		}()
+		verifier := &realityVerifier{
+			serverName:  "decoy.example",
+			rootCAs:     rootCAs,
+			currentTime: currentTime,
+			authKey:     decoyAuthKey,
+		}
+		clientTLS := utls.UClient(clientSide, &utls.Config{
+			InsecureSkipVerify:    true,
+			VerifyPeerCertificate: verifier.VerifyPeerCertificate,
+		}, utls.HelloGolang)
+		verifier.UConn = clientTLS
+		handshakeErr := clientTLS.Handshake()
+		_ = clientSide.Close()
+		<-serverResult
+		_ = serverSide.Close()
+		return verifier, handshakeErr
+	}
+
+	verifier, err := handshake(t, rootPool, fixedTime)
+	if err != nil {
+		t.Fatalf("handshake with configured time and root pool failed: %v", err)
+	}
+	if verifier.verified {
+		t.Fatal("decoy certificate unexpectedly verified as REALITY")
+	}
+	if _, err = handshake(t, nil, fixedTime); err == nil {
+		t.Fatal("handshake with system roots unexpectedly succeeded")
+	}
+	if _, err = handshake(t, rootPool, time.Now()); err == nil {
+		t.Fatal("handshake with system time unexpectedly succeeded")
+	}
+}
+
 type closeTrackingConn struct {
 	net.Conn
 	closeCount atomic.Int32
