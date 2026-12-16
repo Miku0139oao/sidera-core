@@ -135,6 +135,11 @@ func TestQUICClientHelloECHPublicNameGuard(t *testing.T) {
 	}
 }
 
+// The packet length is a QUIC variable-length integer. The old bounds check
+// `hdrLen+int(packetLen) > len(packet)` truncated packetLen to int on 32-bit
+// platforms, so only the "varint8-low32-in-packet" vector tells the old and
+// fixed checks apart, and only when built for a 32-bit architecture (e.g.
+// GOARCH=386); on 64-bit platforms both checks reject every vector.
 func TestQUICClientHelloRejectsOversizedPacketLength(t *testing.T) {
 	t.Parallel()
 	prefix := []byte{0xc0}
@@ -144,8 +149,11 @@ func TestQUICClientHelloRejectsOversizedPacketLength(t *testing.T) {
 	prefix = append(prefix, 0) // source connection ID length
 	prefix = append(prefix, 0) // token length
 	cases := map[string][]byte{
-		"uint32-max": {0xc0, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff},
-		"uint62-max": {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+		"varint4-max": {0xff, 0xff, 0xff, 0xff},
+		"varint8-max": {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+		// 0x100000020: the low 32 bits (0x20 = 32) fit in the 40 bytes left
+		// after the header, so the old check accepted it when int is 32 bits.
+		"varint8-low32-in-packet": {0xc0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x20},
 	}
 	for name, length := range cases {
 		packet := append(append([]byte(nil), prefix...), length...)
