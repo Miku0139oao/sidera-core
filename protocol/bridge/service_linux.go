@@ -91,7 +91,7 @@ func (s *Service) start(bridgeName string) error {
 	if err != nil {
 		return E.Cause(err, "set bridge tun up")
 	}
-	inet6Active, err := setupBridgeNetfilter(s.logger, s.nftTableName, s.tunName, s.inet6Port.IsValid())
+	inet6Active, err := setupBridgeNetfilter(s.logger, s.nftTableName, s.tunName, s.inet4Port, s.inet6Port)
 	if err != nil {
 		return E.Cause(err, "set up bridge netfilter")
 	}
@@ -133,7 +133,7 @@ func (s *Service) syncEgressLocked() error {
 		return nil
 	}
 	for _, family := range activeBridgeFamilies(s.inet6Port) {
-		s.syncEgressFamilyLocked(family, link.Attrs().Index)
+		s.syncEgressFamilyLocked(family, link)
 	}
 	s.updateClampLocked(link.Attrs().MTU)
 	return nil
@@ -142,7 +142,8 @@ func (s *Service) syncEgressLocked() error {
 // Unlike the in-process backend this copies routes from every table: on Android
 // netd leaves the main table empty and keeps each network's routes in its own
 // table, resolvable only through fwmark rules that forwarded packets never carry.
-func (s *Service) syncEgressFamilyLocked(family int, linkIndex int) {
+func (s *Service) syncEgressFamilyLocked(family int, link netlink.Link) {
+	linkIndex := link.Attrs().Index
 	routes, err := netlink.RouteListFiltered(family, &netlink.Route{
 		LinkIndex: linkIndex,
 		Table:     unix.RT_TABLE_UNSPEC,
@@ -178,6 +179,9 @@ func (s *Service) syncEgressFamilyLocked(family int, linkIndex int) {
 		blackholeBridgeDefault(s.routeTable, family)
 		s.logger.Debug("no default route on bridge egress ", s.egressName)
 		return
+	}
+	if defaultRoute.Gw != nil && isLinkAddress(link, family, defaultRoute.Gw) {
+		defaultRoute.Gw = nil
 	}
 	defaultRoute.Table = s.routeTable
 	defaultRoute.ILinkIndex = 0
