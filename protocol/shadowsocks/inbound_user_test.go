@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
+	"github.com/Miku0139oao/sidera-core/common/listener"
+	"github.com/Miku0139oao/sidera-core/option"
 	"github.com/sagernet/sing/common/logger"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/stretchr/testify/require"
@@ -31,9 +33,16 @@ func TestNewConnectionPreservesDetourUser(t *testing.T) {
 	inbound := &Inbound{
 		router: router,
 		logger: logger.NOP(),
+		listener: listener.New(listener.Options{
+			Listen: option.ListenOptions{Detour: "detour-tag"},
+		}),
 	}
 	ctx := adapter.WithContext(context.Background(), &adapter.InboundContext{User: "outer"})
 	err := inbound.newConnection(ctx, nil, adapter.InboundContext{})
 	require.NoError(t, err)
 	require.Equal(t, "outer", router.metadata.User)
+	require.Equal(t, "detour-tag", router.metadata.InboundDetour)
+	err = inbound.newPacketConnection(ctx, nil, adapter.InboundContext{})
+	require.NoError(t, err)
+	require.Equal(t, "detour-tag", router.metadata.InboundDetour)
 }
