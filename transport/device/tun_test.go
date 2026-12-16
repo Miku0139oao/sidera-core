@@ -2,6 +2,7 @@ package device
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"testing"
@@ -163,104 +164,196 @@ func TestOpenTunNameSelectionHooks(t *testing.T) {
 	}
 }
 
-func TestOpenTunConcurrentNaming(t *testing.T) {
-	// Simulate a host: CalculateInterfaceName scans existing interfaces and
-	// opening a TUN makes its name appear. The second caller must not choose a
-	// name until the first caller has opened its interface and returned.
-	var registryAccess sync.Mutex
-	registry := make(map[string]bool)
-	interfaceExists := func(name string) bool {
-		registryAccess.Lock()
-		defer registryAccess.Unlock()
-		return registry[name]
-	}
-	calculateName := func(namePrefix string) string {
-		registryAccess.Lock()
-		defer registryAccess.Unlock()
-		for index := 0; ; index++ {
-			name := fmt.Sprintf("%s%d", namePrefix, index)
-			if !registry[name] {
-				return name
-			}
+// fakeTunHost emulates the interface table that tun.CalculateInterfaceName
+// scans and that tun.New extends once the adapter exists.
+type fakeTunHost struct {
+	access     sync.Mutex
+	interfaces map[string]bool
+}
+
+func newFakeTunHost() *fakeTunHost {
+	return &fakeTunHost{interfaces: make(map[string]bool)}
+}
+
+func (h *fakeTunHost) interfaceExists(name string) bool {
+	h.access.Lock()
+	defer h.access.Unlock()
+	return h.interfaces[name]
+}
+
+func (h *fakeTunHost) calculateName(namePrefix string) string {
+	h.access.Lock()
+	defer h.access.Unlock()
+	for index := 0; ; index++ {
+		name := fmt.Sprintf("%s%d", namePrefix, index)
+		if !h.interfaces[name] {
+			return name
 		}
 	}
-	openDevice := func(options tun.Options) (tun.Tun, error) {
-		registryAccess.Lock()
-		registry[options.Name] = true
-		registryAccess.Unlock()
-		return nil, nil
-	}
-	firstEntered := make(chan struct{})
-	releaseFirst := make(chan struct{})
-	var releaseFirstOnce sync.Once
-	releaseFirstCall := func() {
-		releaseFirstOnce.Do(func() {
-			close(releaseFirst)
-		})
-	}
-	defer releaseFirstCall()
+}
 
-	firstOptions := &tun.Options{}
-	firstDone := make(chan error, 1)
-	go func() {
-		_, err := openTun(firstOptions, "wg", "", tunNameHooks{
-			interfaceExists: interfaceExists,
-			calculateName: func(namePrefix string) string {
-				name := calculateName(namePrefix)
-				close(firstEntered)
-				<-releaseFirst
-				return name
-			},
-			open: openDevice,
-		})
-		firstDone <- err
-	}()
-	select {
-	case <-firstEntered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("first OpenTun call did not enter naming")
-	}
+func (h *fakeTunHost) register(name string) {
+	h.access.Lock()
+	defer h.access.Unlock()
+	h.interfaces[name] = true
+}
 
-	secondEntered := make(chan struct{})
-	secondOptions := &tun.Options{}
-	secondDone := make(chan error, 1)
-	go func() {
-		_, err := openTun(secondOptions, "wg", "", tunNameHooks{
-			interfaceExists: interfaceExists,
-			calculateName: func(namePrefix string) string {
-				close(secondEntered)
-				return calculateName(namePrefix)
-			},
-			open: openDevice,
-		})
-		secondDone <- err
-	}()
+func (h *fakeTunHost) snapshot() map[string]bool {
+	h.access.Lock()
+	defer h.access.Unlock()
+	return maps.Clone(h.interfaces)
+}
+
+func waitOpenTun(t *testing.T, done <-chan error, call string) {
+	t.Helper()
 	select {
-	case <-secondEntered:
-		t.Fatal("second OpenTun call entered naming before the first call returned")
-	case <-time.After(100 * time.Millisecond):
-	}
-	releaseFirstCall()
-	select {
-	case err := <-firstDone:
+	case err := <-done:
 		if err != nil {
 			t.Fatal(err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("first OpenTun call did not return")
+		t.Fatalf("%s OpenTun call did not return", call)
 	}
-	select {
-	case err := <-secondDone:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("second OpenTun call did not return")
-	}
+}
+
+func assertConcurrentNames(t *testing.T, host *fakeTunHost, firstOptions, secondOptions *tun.Options) {
+	t.Helper()
 	if firstOptions.Name != "wg0" {
 		t.Fatalf("expected first auto name wg0, got %q", firstOptions.Name)
 	}
 	if secondOptions.Name != "wg1" {
 		t.Fatalf("expected second auto name wg1, got %q", secondOptions.Name)
 	}
+	if registry := host.snapshot(); !maps.Equal(registry, map[string]bool{"wg0": true, "wg1": true}) {
+		t.Fatalf("expected registered interfaces wg0 and wg1, got %v", registry)
+	}
+}
+
+func TestOpenTunConcurrentNaming(t *testing.T) {
+	// autoNameAccess must stay held until the device has been opened: tun.New is
+	// what makes the new interface visible to the next caller's lookup.
+	t.Run("blocks in open hook", func(t *testing.T) {
+		host := newFakeTunHost()
+		firstOpened := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var releaseFirstOnce sync.Once
+		releaseFirstCall := func() {
+			releaseFirstOnce.Do(func() {
+				close(releaseFirst)
+			})
+		}
+		defer releaseFirstCall()
+
+		firstOptions := &tun.Options{}
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := openTun(firstOptions, "wg", "", tunNameHooks{
+				interfaceExists: host.interfaceExists,
+				calculateName:   host.calculateName,
+				open: func(options tun.Options) (tun.Tun, error) {
+					close(firstOpened)
+					<-releaseFirst
+					// Mimic tun.New: the name is chosen before the adapter is
+					// opened and only appears in the interface table afterwards.
+					host.register(options.Name)
+					return nil, nil
+				},
+			})
+			firstDone <- err
+		}()
+		select {
+		case <-firstOpened:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first OpenTun call did not enter open")
+		}
+
+		secondEntered := make(chan struct{})
+		secondOptions := &tun.Options{}
+		secondDone := make(chan error, 1)
+		go func() {
+			_, err := openTun(secondOptions, "wg", "", tunNameHooks{
+				interfaceExists: host.interfaceExists,
+				calculateName: func(namePrefix string) string {
+					close(secondEntered)
+					return host.calculateName(namePrefix)
+				},
+				open: func(options tun.Options) (tun.Tun, error) {
+					host.register(options.Name)
+					return nil, nil
+				},
+			})
+			secondDone <- err
+		}()
+		select {
+		case <-secondEntered:
+			t.Fatal("second OpenTun call entered naming while the first call was still opening its device")
+		case <-time.After(100 * time.Millisecond):
+		}
+		releaseFirstCall()
+		waitOpenTun(t, firstDone, "first")
+		waitOpenTun(t, secondDone, "second")
+		assertConcurrentNames(t, host, firstOptions, secondOptions)
+	})
+
+	t.Run("blocks in calculateName", func(t *testing.T) {
+		host := newFakeTunHost()
+		openDevice := func(options tun.Options) (tun.Tun, error) {
+			host.register(options.Name)
+			return nil, nil
+		}
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var releaseFirstOnce sync.Once
+		releaseFirstCall := func() {
+			releaseFirstOnce.Do(func() {
+				close(releaseFirst)
+			})
+		}
+		defer releaseFirstCall()
+
+		firstOptions := &tun.Options{}
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := openTun(firstOptions, "wg", "", tunNameHooks{
+				interfaceExists: host.interfaceExists,
+				calculateName: func(namePrefix string) string {
+					name := host.calculateName(namePrefix)
+					close(firstEntered)
+					<-releaseFirst
+					return name
+				},
+				open: openDevice,
+			})
+			firstDone <- err
+		}()
+		select {
+		case <-firstEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first OpenTun call did not enter naming")
+		}
+
+		secondEntered := make(chan struct{})
+		secondOptions := &tun.Options{}
+		secondDone := make(chan error, 1)
+		go func() {
+			_, err := openTun(secondOptions, "wg", "", tunNameHooks{
+				interfaceExists: host.interfaceExists,
+				calculateName: func(namePrefix string) string {
+					close(secondEntered)
+					return host.calculateName(namePrefix)
+				},
+				open: openDevice,
+			})
+			secondDone <- err
+		}()
+		select {
+		case <-secondEntered:
+			t.Fatal("second OpenTun call entered naming before the first call finished choosing a name")
+		case <-time.After(100 * time.Millisecond):
+		}
+		releaseFirstCall()
+		waitOpenTun(t, firstDone, "first")
+		waitOpenTun(t, secondDone, "second")
+		assertConcurrentNames(t, host, firstOptions, secondOptions)
+	})
 }
