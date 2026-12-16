@@ -66,11 +66,13 @@ func startDebugHTTPServer(logger log.Logger, options option.DebugOptions) (*http
 	if err != nil {
 		return nil, E.Cause(err, "listen debug HTTP server")
 	}
-	go func() {
-		err := server.Serve(listener)
-		if err != nil && !E.IsClosed(err) {
-			logger.Error(E.Cause(err, "serve debug HTTP server"))
-		}
-	}()
+	go serveDebugHTTP(server, listener, logger)
 	return server, nil
+}
+
+func serveDebugHTTP(server *http.Server, listener net.Listener, logger log.Logger) {
+	err := server.Serve(listener)
+	if err != nil && !E.IsClosed(err) {
+		logger.Error(E.Cause(err, "serve debug HTTP server"))
+	}
 }
