@@ -14,6 +14,7 @@ import (
 	"github.com/Miku0139oao/sidera-core/common/iponly"
 	C "github.com/Miku0139oao/sidera-core/constant"
 	"github.com/Miku0139oao/sidera-core/option"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/logger"
@@ -29,6 +30,7 @@ type stubPacketResolveDialer struct {
 	listenPacketCalled              bool
 	listenPacketWithDestinationUsed bool
 	listenSerialNetworkPacketCalled bool
+	listenErr                       error
 	destination                     netip.Addr
 	conn                            net.PacketConn
 }
@@ -45,6 +47,9 @@ func (d *stubPacketResolveDialer) ListenPacket(ctx context.Context, destination 
 
 func (d *stubPacketResolveDialer) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	d.listenPacketWithDestinationUsed = true
+	if d.listenErr != nil {
+		return nil, netip.Addr{}, d.listenErr
+	}
 	return d.conn, d.destination, nil
 }
 
@@ -324,6 +329,185 @@ func TestDirectListenPacketWithDestinationRejectsLoopback(t *testing.T) {
 	require.False(t, stub.listenPacketCalled)
 	require.False(t, stub.listenPacketWithDestinationUsed)
 	require.False(t, stub.listenSerialNetworkPacketCalled)
+}
+
+func TestDirectListenPacketUnmappingDisabled(t *testing.T) {
+	t.Parallel()
+	destinationAddress := netip.MustParseAddr("127.0.0.1")
+	recorder := &recordingPacketConn{}
+	stub := &stubPacketResolveDialer{conn: recorder, destination: destinationAddress}
+	outbound := newTestPacketOutbound(t, stub)
+	destination := M.ParseSocksaddr("example.com:53")
+	otherDestination := M.ParseSocksaddr("second-domain.example:53")
+
+	gotConn, err := outbound.ListenPacket(context.Background(), destination)
+	require.NoError(t, err)
+	require.NotSame(t, recorder, gotConn)
+	_, isNAT := gotConn.(bufio.NATPacketConn)
+	require.True(t, isNAT)
+	_, wrappedIPOnly := common.Cast[*iponly.PacketConn](gotConn)
+	require.True(t, wrappedIPOnly)
+	require.True(t, stub.listenPacketWithDestinationUsed)
+	require.False(t, stub.listenPacketCalled)
+	packetConn := requirePacketConn(t, gotConn)
+
+	firstPayload := newTestPacketBuffer(t, "first-domain")
+	require.NoError(t, packetConn.WritePacket(firstPayload, destination))
+	require.Len(t, recorder.writePacketCalls, 1)
+	require.Equal(t, []byte("first-domain"), recorder.writePacketCalls[0].payload)
+	require.Equal(t, M.SocksaddrFrom(destinationAddress, 53), recorder.writePacketCalls[0].destination)
+	requirePacketBufferReleased(t, firstPayload)
+
+	secondPayload := newTestPacketBuffer(t, "second-domain")
+	require.NoError(t, packetConn.WritePacket(secondPayload, otherDestination))
+	require.Len(t, recorder.writePacketCalls, 1)
+	require.Equal(t, []byte("first-domain"), recorder.writePacketCalls[0].payload)
+	requirePacketBufferReleased(t, secondPayload)
+
+	n, err := gotConn.WriteTo([]byte("first-address"), destination)
+	require.NoError(t, err)
+	require.Equal(t, len("first-address"), n)
+	require.Len(t, recorder.writeToCalls, 1)
+	require.Equal(t, []byte("first-address"), recorder.writeToCalls[0].payload)
+	require.Equal(t, M.SocksaddrFrom(destinationAddress, 53), M.SocksaddrFromNet(recorder.writeToCalls[0].addr))
+
+	n, err = gotConn.WriteTo([]byte("second-address"), otherDestination)
+	require.NoError(t, err)
+	require.Equal(t, len("second-address"), n)
+	require.Len(t, recorder.writeToCalls, 1)
+
+	ipDestination := M.SocksaddrFrom(netip.MustParseAddr("127.0.0.9"), 53)
+	ipPayload := newTestPacketBuffer(t, "ip-destination")
+	require.NoError(t, packetConn.WritePacket(ipPayload, ipDestination))
+	require.Len(t, recorder.writePacketCalls, 2)
+	require.Equal(t, ipDestination, recorder.writePacketCalls[1].destination)
+	requirePacketBufferReleased(t, ipPayload)
+}
+
+func TestDirectListenPacketUnmappingEnabled(t *testing.T) {
+	t.Parallel()
+	destinationAddress := netip.MustParseAddr("127.0.0.1")
+	recorder := &recordingPacketConn{}
+	stub := &stubPacketResolveDialer{conn: recorder, destination: destinationAddress}
+	outbound := newTestPacketOutbound(t, stub)
+	ctx := adapter.WithContext(context.Background(), &adapter.InboundContext{UDPDisableDomainUnmapping: true})
+	destination := M.ParseSocksaddr("example.com:53")
+
+	gotConn, err := outbound.ListenPacket(ctx, destination)
+	require.NoError(t, err)
+	require.NotSame(t, recorder, gotConn)
+	require.IsType(t, (*iponly.PacketConn)(nil), gotConn)
+	_, isNAT := gotConn.(bufio.NATPacketConn)
+	require.False(t, isNAT)
+	require.True(t, stub.listenPacketWithDestinationUsed)
+	require.False(t, stub.listenPacketCalled)
+	packetConn := requirePacketConn(t, gotConn)
+
+	droppedDomain := newTestPacketBuffer(t, "domain-destination")
+	require.NoError(t, packetConn.WritePacket(droppedDomain, destination))
+	require.Empty(t, recorder.writePacketCalls)
+	requirePacketBufferReleased(t, droppedDomain)
+
+	droppedOtherDomain := newTestPacketBuffer(t, "other-domain-destination")
+	require.NoError(t, packetConn.WritePacket(droppedOtherDomain, M.ParseSocksaddr("second-domain.example:53")))
+	require.Empty(t, recorder.writePacketCalls)
+	requirePacketBufferReleased(t, droppedOtherDomain)
+
+	n, err := gotConn.WriteTo([]byte("domain-address"), destination)
+	require.NoError(t, err)
+	require.Equal(t, len("domain-address"), n)
+	require.Empty(t, recorder.writeToCalls)
+
+	ipDestination := M.SocksaddrFrom(destinationAddress, 53)
+	allowed := newTestPacketBuffer(t, "ip-destination")
+	require.NoError(t, packetConn.WritePacket(allowed, ipDestination))
+	require.Len(t, recorder.writePacketCalls, 1)
+	require.Equal(t, []byte("ip-destination"), recorder.writePacketCalls[0].payload)
+	require.Equal(t, ipDestination, recorder.writePacketCalls[0].destination)
+	requirePacketBufferReleased(t, allowed)
+
+	n, err = gotConn.WriteTo([]byte("ip-address"), ipDestination)
+	require.NoError(t, err)
+	require.Equal(t, len("ip-address"), n)
+	require.Len(t, recorder.writeToCalls, 1)
+	require.Equal(t, []byte("ip-address"), recorder.writeToCalls[0].payload)
+	require.Equal(t, ipDestination, M.SocksaddrFromNet(recorder.writeToCalls[0].addr))
+}
+
+func TestDirectListenPacketUnresolvedDestination(t *testing.T) {
+	t.Parallel()
+	recorder := &recordingPacketConn{}
+	stub := &stubPacketResolveDialer{conn: recorder}
+	outbound := newTestPacketOutbound(t, stub)
+	destination := M.ParseSocksaddr("example.com:53")
+
+	gotConn, err := outbound.ListenPacket(context.Background(), destination)
+	require.NoError(t, err)
+	require.NotSame(t, recorder, gotConn)
+	require.IsType(t, (*iponly.PacketConn)(nil), gotConn)
+	_, isNAT := gotConn.(bufio.NATPacketConn)
+	require.False(t, isNAT)
+	require.True(t, stub.listenPacketWithDestinationUsed)
+	require.False(t, stub.listenPacketCalled)
+	packetConn := requirePacketConn(t, gotConn)
+
+	droppedDomain := newTestPacketBuffer(t, "unresolved-domain")
+	require.NoError(t, packetConn.WritePacket(droppedDomain, destination))
+	require.Empty(t, recorder.writePacketCalls)
+	requirePacketBufferReleased(t, droppedDomain)
+
+	droppedOtherDomain := newTestPacketBuffer(t, "second-domain")
+	require.NoError(t, packetConn.WritePacket(droppedOtherDomain, M.ParseSocksaddr("second-domain.example:53")))
+	require.Empty(t, recorder.writePacketCalls)
+	requirePacketBufferReleased(t, droppedOtherDomain)
+
+	n, err := gotConn.WriteTo([]byte("unresolved-address"), destination)
+	require.NoError(t, err)
+	require.Equal(t, len("unresolved-address"), n)
+	require.Empty(t, recorder.writeToCalls)
+
+	ipDestination := M.SocksaddrFrom(netip.MustParseAddr("127.0.0.1"), 53)
+	allowed := newTestPacketBuffer(t, "ip-destination")
+	require.NoError(t, packetConn.WritePacket(allowed, ipDestination))
+	require.Len(t, recorder.writePacketCalls, 1)
+	require.Equal(t, []byte("ip-destination"), recorder.writePacketCalls[0].payload)
+	require.Equal(t, ipDestination, recorder.writePacketCalls[0].destination)
+	requirePacketBufferReleased(t, allowed)
+
+	n, err = gotConn.WriteTo([]byte("ip-address"), ipDestination)
+	require.NoError(t, err)
+	require.Equal(t, len("ip-address"), n)
+	require.Len(t, recorder.writeToCalls, 1)
+	require.Equal(t, []byte("ip-address"), recorder.writeToCalls[0].payload)
+	require.Equal(t, ipDestination, M.SocksaddrFromNet(recorder.writeToCalls[0].addr))
+}
+
+func TestDirectListenPacketRejectsLoopback(t *testing.T) {
+	t.Parallel()
+	recorder := &recordingPacketConn{}
+	stub := &stubPacketResolveDialer{conn: recorder, destination: netip.MustParseAddr("10.0.0.1")}
+	outbound := newTestPacketOutbound(t, stub)
+	outbound.myAddresses.Store([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")})
+
+	conn, err := outbound.ListenPacket(context.Background(), M.SocksaddrFrom(netip.MustParseAddr("10.0.0.1"), 53))
+	require.ErrorContains(t, err, "loopback connection to TUN range")
+	require.Nil(t, conn)
+	require.False(t, stub.listenPacketCalled)
+	require.False(t, stub.listenPacketWithDestinationUsed)
+}
+
+func TestDirectListenPacketPropagatesListenError(t *testing.T) {
+	t.Parallel()
+	recorder := &recordingPacketConn{}
+	listenErr := errors.New("listen failed")
+	stub := &stubPacketResolveDialer{conn: recorder, destination: netip.MustParseAddr("127.0.0.1"), listenErr: listenErr}
+	outbound := newTestPacketOutbound(t, stub)
+
+	conn, err := outbound.ListenPacket(context.Background(), M.ParseSocksaddr("example.com:53"))
+	require.ErrorIs(t, err, listenErr)
+	require.Nil(t, conn)
+	require.True(t, stub.listenPacketWithDestinationUsed)
+	require.False(t, stub.listenPacketCalled)
 }
 
 func TestDirectListenSerialNetworkPacketWrapsIPOnly(t *testing.T) {

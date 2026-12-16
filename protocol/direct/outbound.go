@@ -181,11 +181,15 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "outbound packet connection")
-	conn, err := h.dialer.ListenPacket(ctx, destination)
+	conn, destinationAddress, err := h.dialer.ListenPacketWithDestination(ctx, destination)
 	if err != nil {
 		return nil, err
 	}
-	return conn, nil
+	packetConn := iponly.NewPacketConn(h.logger, conn)
+	if destinationAddress.IsValid() && !metadata.UDPDisableDomainUnmapping {
+		return bufio.NewNATPacketConn(packetConn, M.SocksaddrFrom(destinationAddress, destination.Port), destination), nil
+	}
+	return packetConn, nil
 }
 
 func (h *Outbound) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
