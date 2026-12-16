@@ -102,6 +102,7 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 				DisableOptimisticCache: dialOptions.DomainResolver.DisableOptimisticCache,
 				RewriteTTL:             dialOptions.DomainResolver.RewriteTTL,
 				ClientSubnet:           dialOptions.DomainResolver.ClientSubnet.Build(netip.Prefix{}),
+				DisableReverseMapping:  true,
 			}
 			resolveFallbackDelay = time.Duration(dialOptions.FallbackDelay)
 		} else if options.DirectResolver {
@@ -114,15 +115,18 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 					return nil, E.New("default domain resolver not found: " + defaultOptions.DomainResolver)
 				}
 				dnsQueryOptions.Transport = transport
+				dnsQueryOptions.DisableReverseMapping = true
 				resolveFallbackDelay = time.Duration(dialOptions.FallbackDelay)
 			} else {
 				transports := dnsTransport.Transports()
 				if len(transports) < 2 {
 					dnsQueryOptions.Transport = dnsTransport.Default()
+					dnsQueryOptions.DisableReverseMapping = true
 				} else if options.NewDialer {
 					return nil, E.New("missing domain resolver for domain server address")
 				} else {
 					deprecated.Report(options.Context, deprecated.OptionMissingDomainResolver)
+					dnsQueryOptions.DisableReverseMapping = true
 				}
 			}
 			if

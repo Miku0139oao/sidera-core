@@ -30,6 +30,12 @@ func u24(n int) []byte {
 // serverName == "" omits the SNI extension. supportedVersions, when non-empty,
 // is encoded as the supported_versions extension (TLS 1.3 style).
 func tlsClientHelloRecord(serverName string, supportedVersions []uint16) []byte {
+	return tlsClientHelloRecordExt(serverName, supportedVersions)
+}
+
+// tlsClientHelloRecordExt is tlsClientHelloRecord with additional empty
+// extensions appended, used to exercise extension-specific sniff behavior.
+func tlsClientHelloRecordExt(serverName string, supportedVersions []uint16, extraExtensions ...uint16) []byte {
 	var body bytes.Buffer
 	body.Write([]byte{0x03, 0x03})
 	body.Write(make([]byte, 32))
@@ -57,6 +63,10 @@ func tlsClientHelloRecord(serverName string, supportedVersions []uint16) []byte 
 		ext.Write([]byte{0x00, 0x2b})
 		ext.Write(be16(len(data)))
 		ext.Write(data)
+	}
+	for _, extension := range extraExtensions {
+		ext.Write(be16(int(extension)))
+		ext.Write(be16(0))
 	}
 	if ext.Len() > 0 {
 		body.Write(be16(ext.Len()))
@@ -136,6 +146,61 @@ func TestTLSClientHelloNoSNI(t *testing.T) {
 	require.Empty(t, metadata.Domain)
 }
 
+func TestTLSClientHelloKeepsReverseMappedDomain(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		server   string
+		expected string
+	}{
+		{name: "no-sni", server: "", expected: "kept.example"},
+		{name: "ipv4-literal", server: "192.0.2.10", expected: "kept.example"},
+		{name: "ipv6-literal", server: "2001:db8::10", expected: "kept.example"},
+		{name: "hostname", server: "override.example", expected: "override.example"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hello := tlsClientHelloRecord(tc.server, []uint16{tls.VersionTLS13})
+			metadata := adapter.InboundContext{Domain: "kept.example"}
+			err := sniff.TLSClientHello(context.Background(), &metadata, bytes.NewReader(hello))
+			require.NoError(t, err)
+			require.Equal(t, C.ProtocolTLS, metadata.Protocol)
+			require.Equal(t, tc.expected, metadata.Domain)
+		})
+	}
+}
+
+func TestTLSClientHelloECHPublicNameGuard(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		server   string
+		ech      bool
+		expected string
+	}{
+		{name: "ech-public-name", server: "public.example", ech: true, expected: "mapped.example"},
+		{name: "public-name-without-ech-extension", server: "public.example", ech: false, expected: "public.example"},
+		{name: "ech-different-sni", server: "other.example", ech: true, expected: "other.example"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var hello []byte
+			if tc.ech {
+				hello = tlsClientHelloRecordExt(tc.server, []uint16{tls.VersionTLS13}, 0xfe0d)
+			} else {
+				hello = tlsClientHelloRecord(tc.server, []uint16{tls.VersionTLS13})
+			}
+			metadata := adapter.InboundContext{Domain: "mapped.example", ECHPublicName: "public.example"}
+			err := sniff.TLSClientHello(context.Background(), &metadata, bytes.NewReader(hello))
+			require.NoError(t, err)
+			require.Equal(t, C.ProtocolTLS, metadata.Protocol)
+			require.Equal(t, tc.expected, metadata.Domain)
+		})
+	}
+}
+
 func TestTLSClientHelloSupportedVersions(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -160,6 +225,46 @@ func TestTLSClientHelloSupportedVersions(t *testing.T) {
 			require.Equal(t, "sni."+tc.name+".example", metadata.Domain)
 		})
 	}
+}
+
+func TestTLSClientHelloMultiRecord(t *testing.T) {
+	t.Parallel()
+	hello := tlsClientHelloRecord("www.example.com", []uint16{tls.VersionTLS13})
+	payload := hello[5:]
+	split := len(payload) / 2
+	record1 := append([]byte{0x16, 0x03, 0x01}, be16(split)...)
+	record1 = append(record1, payload[:split]...)
+	record2 := append([]byte{0x16, 0x03, 0x01}, be16(len(payload)-split)...)
+	record2 = append(record2, payload[split:]...)
+
+	var metadata adapter.InboundContext
+	err := sniff.TLSClientHello(context.Background(), &metadata, bytes.NewReader(record1))
+	require.ErrorIs(t, err, sniff.ErrNeedMoreData)
+	require.Empty(t, metadata.Protocol)
+	require.Empty(t, metadata.Domain)
+
+	var combined adapter.InboundContext
+	err = sniff.TLSClientHello(context.Background(), &combined, bytes.NewReader(append(append([]byte(nil), record1...), record2...)))
+	require.NoError(t, err)
+	require.Equal(t, C.ProtocolTLS, combined.Protocol)
+	require.Equal(t, "www.example.com", combined.Domain)
+
+	conn := &chunkConn{chunks: [][]byte{record1, record2}}
+	sniffBuffer := buf.NewPacket()
+	t.Cleanup(sniffBuffer.Release)
+	var peeked adapter.InboundContext
+	err = sniff.PeekStream(
+		context.Background(),
+		&peeked,
+		conn,
+		nil,
+		sniffBuffer,
+		time.Second,
+		sniff.TLSClientHello,
+	)
+	require.NoError(t, err)
+	require.Equal(t, C.ProtocolTLS, peeked.Protocol)
+	require.Equal(t, "www.example.com", peeked.Domain)
 }
 
 func TestTLSClientHelloTruncatedNeedsMoreData(t *testing.T) {

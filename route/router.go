@@ -99,6 +99,32 @@ func (r *Router) Initialize(rules []option.Rule, ruleSets []option.RuleSet) erro
 	return nil
 }
 
+func (r *Router) ValidateRuleActions() error {
+	for i, rule := range r.rules {
+		var outboundTag, serverTag string
+		switch action := rule.Action().(type) {
+		case *R.RuleActionRoute:
+			outboundTag = action.Outbound
+		case *R.RuleActionBypass:
+			outboundTag = action.Outbound
+		case *R.RuleActionResolve:
+			serverTag = action.Server
+		}
+		if outboundTag != "" {
+			if _, loaded := r.outbound.Outbound(outboundTag); !loaded {
+				return E.New("rule[", i, "]: outbound not found: ", outboundTag)
+			}
+		}
+		if serverTag != "" {
+			// The implicit local DNS transport is only created when the transport manager starts.
+			if _, loaded := r.dnsTransport.Transport(serverTag); !loaded && serverTag != "local" {
+				return E.New("rule[", i, "]: DNS server not found: ", serverTag)
+			}
+		}
+	}
+	return nil
+}
+
 func (r *Router) Start(stage adapter.StartStage) error {
 	monitor := taskmonitor.New(r.logger, C.StartTimeout)
 	switch stage {

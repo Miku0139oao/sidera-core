@@ -22,6 +22,7 @@ type DNSRouter interface {
 	Lookup(ctx context.Context, domain string, options DNSQueryOptions) ([]netip.Addr, error)
 	ClearCache()
 	LookupReverseMapping(ip netip.Addr) (string, bool)
+	LookupECHPublicName(domain string) string
 	ResetNetwork()
 }
 
@@ -42,6 +43,7 @@ type DNSQueryOptions struct {
 	RewriteTTL             *uint32
 	Timeout                time.Duration
 	ClientSubnet           netip.Prefix
+	DisableReverseMapping  bool
 }
 
 func DNSQueryOptionsFrom(ctx context.Context, options *option.DomainResolveOptions) (DNSQueryOptions, error) {
@@ -61,6 +63,7 @@ func DNSQueryOptionsFrom(ctx context.Context, options *option.DomainResolveOptio
 		RewriteTTL:             options.RewriteTTL,
 		Timeout:                time.Duration(options.Timeout),
 		ClientSubnet:           options.ClientSubnet.Build(netip.Prefix{}),
+		DisableReverseMapping:  true,
 	}, nil
 }
 

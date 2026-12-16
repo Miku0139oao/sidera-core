@@ -293,7 +293,7 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 			if response != nil {
 				refreshStale := isStale && !options.DisableOptimisticCache
 				if refreshStale {
-					c.backgroundRefreshDNS(transport, cacheKey, message.Copy(), options, responseChecker)
+					c.backgroundRefreshDNS(transport, cacheKey, message.Copy(), options)
 				}
 				if responseRejected(response, responseChecker) {
 					response.Id = message.Id
@@ -568,7 +568,7 @@ func (c *Client) questionCache(ctx context.Context, transport adapter.DNSTranspo
 		if options.DisableOptimisticCache {
 			return nil, ErrNotCached
 		}
-		c.backgroundRefreshDNS(transport, cacheKey, c.prepareExchangeMessage(message.Copy(), options), options, responseChecker)
+		c.backgroundRefreshDNS(transport, cacheKey, c.prepareExchangeMessage(message.Copy(), options), options)
 	}
 	if responseRejected(response, responseChecker) {
 		logRejectedResponse(c.logger, ctx, response)
@@ -671,7 +671,7 @@ func applyResponseOptions(question dns.Question, response *dns.Msg, options adap
 	return timeToLive
 }
 
-func (c *Client) backgroundRefreshDNS(transport adapter.DNSTransport, key dnsCacheKey, message *dns.Msg, options adapter.DNSQueryOptions, responseChecker func(response *dns.Msg) bool) {
+func (c *Client) backgroundRefreshDNS(transport adapter.DNSTransport, key dnsCacheKey, message *dns.Msg, options adapter.DNSQueryOptions) {
 	_, loaded := c.backgroundRefresh.LoadOrStore(key, struct{}{})
 	if loaded {
 		return
@@ -692,17 +692,7 @@ func (c *Client) backgroundRefreshDNS(transport adapter.DNSTransport, key dnsCac
 			}
 			return
 		}
-		if responseChecker != nil {
-			if responseRejected(response, responseChecker) {
-				if c.logger != nil {
-					c.logger.DebugContext(ctx, "optimistic refresh rejected for ", FqdnToDomain(key.Name))
-				}
-				if c.rdrc != nil {
-					c.rdrc.SaveRDRCAsync(key.persistentName(), key.Name, key.Qtype, c.logger)
-				}
-				return
-			}
-		} else if response.Rcode != dns.RcodeSuccess && response.Rcode != dns.RcodeNameError {
+		if response.Rcode != dns.RcodeSuccess && response.Rcode != dns.RcodeNameError {
 			return
 		}
 		timeToLive := applyResponseOptions(key.Question, response, options)

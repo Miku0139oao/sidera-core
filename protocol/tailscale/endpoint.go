@@ -1052,5 +1052,7 @@ func (t *peerDNSQueryHandler) HandlePeerDNSQuery(ctx context.Context, query []by
 		}
 		return nil, err
 	}
-	return response.Pack()
+	compressedResponse := response.Copy()
+	compressedResponse.Compress = true
+	return compressedResponse.Pack()
 }

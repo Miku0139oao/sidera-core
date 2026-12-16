@@ -45,23 +45,27 @@ var errInterfaceIsCellular = E.New("interface is cellular")
 
 type Transport struct {
 	dns.TransportAdapter
-	ctx               context.Context
-	dialer            N.Dialer
-	logger            logger.ContextLogger
-	networkManager    adapter.NetworkManager
-	platformInterface adapter.PlatformInterface
-	interfaceName     string
-	interfaceCallback *list.Element[tun.DefaultInterfaceUpdateCallback]
-	transportLock     sync.RWMutex
-	updatedAt         time.Time
-	lastError         error
-	servers           []M.Socksaddr
-	serverTransports  []adapter.DNSTransport
-	refreshing        atomic.Bool
-	search            []string
-	ndots             int
-	attempts          int
-	optional          bool
+	ctx                     context.Context
+	lifecycleCtx            context.Context
+	lifecycleCancel         context.CancelFunc
+	dialer                  N.Dialer
+	logger                  logger.ContextLogger
+	networkManager          adapter.NetworkManager
+	platformInterface       adapter.PlatformInterface
+	interfaceName           string
+	interfaceCallback       *list.Element[tun.DefaultInterfaceUpdateCallback]
+	interfaceUpdateCallback *list.Element[control.InterfaceUpdateCallback]
+	bindInterface           atomic.Pointer[control.Interface]
+	transportLock           sync.RWMutex
+	updatedAt               time.Time
+	lastError               error
+	servers                 []M.Socksaddr
+	serverTransports        []adapter.DNSTransport
+	refreshing              atomic.Bool
+	search                  []string
+	ndots                   int
+	attempts                int
+	optional                bool
 }
 
 func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, options option.DHCPDNSServerOptions) (adapter.DNSTransport, error) {
@@ -100,16 +104,27 @@ func (t *Transport) Start(stage adapter.StartStage) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	if t.lifecycleCancel == nil {
+		t.lifecycleCtx, t.lifecycleCancel = context.WithCancel(t.ctx)
+	}
 	if t.interfaceName == "" {
 		interfaceMonitor := t.networkManager.InterfaceMonitor()
 		if interfaceMonitor == nil {
 			return E.New("missing monitor for auto DHCP, set route.auto_detect_interface")
 		}
 		t.interfaceCallback = interfaceMonitor.RegisterCallback(t.interfaceUpdated)
+	} else {
+		interfaceFinder := t.networkManager.InterfaceFinder()
+		if bindInterface, err := interfaceFinder.ByName(t.interfaceName); err == nil && bindInterface.Flags&net.FlagUp != 0 {
+			t.bindInterface.Store(bindInterface)
+		}
+		t.interfaceUpdateCallback = interfaceFinder.RegisterInterfaceUpdateCallback(func(interfaces []control.Interface) {
+			t.notifyBindInterfaceUpdate(interfaces)
+		})
 	}
 	go func() {
 		err := t.fetch()
-		if err != nil {
+		if err != nil && t.lifecycleCtx.Err() == nil {
 			if errors.Is(err, errInterfaceIsCellular) && t.optional {
 				t.logger.Debug(E.Cause(errInterfaceIsCellular, "dhcp: fetch DNS servers"))
 			} else {
@@ -120,10 +135,22 @@ func (t *Transport) Start(stage adapter.StartStage) error {
 	return nil
 }
 
+func (t *Transport) lifecycleContext() context.Context {
+	return t.lifecycleCtx
+}
+
 func (t *Transport) Close() error {
+	if t.lifecycleCancel != nil {
+		t.lifecycleCancel()
+	}
 	if t.interfaceCallback != nil {
 		if interfaceMonitor := t.networkManager.InterfaceMonitor(); interfaceMonitor != nil {
 			interfaceMonitor.UnregisterCallback(t.interfaceCallback)
+		}
+	}
+	if t.interfaceUpdateCallback != nil {
+		if interfaceFinder := t.networkManager.InterfaceFinder(); interfaceFinder != nil {
+			interfaceFinder.UnregisterInterfaceUpdateCallback(t.interfaceUpdateCallback)
 		}
 	}
 	t.transportLock.Lock()
@@ -134,11 +161,23 @@ func (t *Transport) Close() error {
 
 func (t *Transport) Reset() {
 	t.transportLock.Lock()
+	if t.lastError == nil && len(t.serverTransports) > 0 {
+		for _, serverTransport := range t.serverTransports {
+			serverTransport.Reset()
+		}
+		staleRefresh := time.Since(t.updatedAt) >= C.DHCPTTL
+		t.transportLock.Unlock()
+		if staleRefresh {
+			t.startRefresh()
+		}
+		return
+	}
 	t.updatedAt = time.Time{}
 	t.lastError = nil
 	t.servers = nil
 	t.closeServerTransports()
 	t.transportLock.Unlock()
+	t.startRefreshForce()
 }
 
 func (t *Transport) closeServerTransports() {
@@ -170,6 +209,9 @@ func (t *Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callba
 	serverTransports := t.serverTransports
 	t.transportLock.RUnlock()
 	if lastError != nil {
+		if time.Since(updatedAt) >= C.DHCPTimeout {
+			t.startRefresh()
+		}
 		callback(nil, E.Cause(lastError, "dhcp: fetch DNS servers"))
 		return
 	}
@@ -206,6 +248,9 @@ func (t *Transport) Fetch() []M.Socksaddr {
 	servers := t.servers
 	t.transportLock.RUnlock()
 	if lastError != nil {
+		if time.Since(updatedAt) >= C.DHCPTimeout {
+			t.startRefresh()
+		}
 		return nil
 	}
 	if len(servers) > 0 && time.Since(updatedAt) >= C.DHCPTTL {
@@ -220,20 +265,37 @@ func (t *Transport) fetch() error {
 	lastError := t.lastError
 	t.transportLock.RUnlock()
 	if lastError != nil {
-		return lastError
-	}
-	if time.Since(updatedAt) < C.DHCPTTL {
+		if time.Since(updatedAt) < C.DHCPTimeout {
+			return lastError
+		}
+	} else if time.Since(updatedAt) < C.DHCPTTL {
 		return nil
 	}
 	t.transportLock.Lock()
 	defer t.transportLock.Unlock()
-	if time.Since(t.updatedAt) < C.DHCPTTL {
+	if t.lastError != nil {
+		if time.Since(t.updatedAt) < C.DHCPTimeout {
+			return t.lastError
+		}
+	} else if time.Since(t.updatedAt) < C.DHCPTTL {
 		return nil
 	}
 	return t.updateServers()
 }
 
 func (t *Transport) startRefresh() {
+	t.startRefresh0(false)
+}
+
+func (t *Transport) startRefreshForce() {
+	t.startRefresh0(true)
+}
+
+func (t *Transport) startRefresh0(force bool) {
+	lifecycleCtx := t.lifecycleContext()
+	if lifecycleCtx == nil || lifecycleCtx.Err() != nil {
+		return
+	}
 	if !t.refreshing.CompareAndSwap(false, true) {
 		return
 	}
@@ -241,11 +303,17 @@ func (t *Transport) startRefresh() {
 		defer t.refreshing.Store(false)
 		t.transportLock.Lock()
 		defer t.transportLock.Unlock()
-		if time.Since(t.updatedAt) < C.DHCPTTL {
+		if lifecycleCtx.Err() != nil {
+			return
+		}
+		if !force && t.lastError != nil && time.Since(t.updatedAt) < C.DHCPTimeout {
+			return
+		}
+		if t.lastError == nil && time.Since(t.updatedAt) < C.DHCPTTL {
 			return
 		}
 		err := t.updateServers()
-		if err != nil {
+		if err != nil && lifecycleCtx.Err() == nil {
 			if errors.Is(err, errInterfaceIsCellular) && t.optional {
 				t.logger.Debug(E.Cause(err, "dhcp: refresh DNS servers"))
 			} else {
@@ -277,36 +345,89 @@ func (t *Transport) fetchInterface() (*control.Interface, error) {
 			return defaultInterface, nil
 		}
 	} else {
-		return t.networkManager.InterfaceFinder().ByName(t.interfaceName)
+		iface, err := t.networkManager.InterfaceFinder().ByName(t.interfaceName)
+		if err != nil {
+			return nil, err
+		}
+		if iface.Flags&net.FlagUp == 0 {
+			return nil, E.New("interface ", t.interfaceName, " is down")
+		}
+		return iface, nil
 	}
 }
 
+func (t *Transport) storeFailure(err error) {
+	t.closeServerTransports()
+	t.servers = nil
+	t.search = nil
+	t.lastError = err
+	t.updatedAt = time.Now()
+}
+
 func (t *Transport) updateServers() error {
+	lifecycleCtx := t.lifecycleContext()
+	if lifecycleCtx == nil {
+		lifecycleCtx = t.ctx
+	}
 	iface, err := t.fetchInterface()
 	if err != nil {
-		t.lastError = err
-		t.updatedAt = time.Now()
+		t.storeFailure(err)
 		return E.Cause(err, "prepare interface")
 	}
 	t.logger.Info("dhcp: query DNS servers on ", iface.Name)
-	fetchCtx, cancel := context.WithTimeout(t.ctx, C.DHCPTimeout)
+	fetchCtx, cancel := context.WithTimeout(lifecycleCtx, C.DHCPTimeout)
 	err = t.fetchServers0(fetchCtx, iface)
 	cancel()
-	t.updatedAt = time.Now()
 	if err != nil {
-		t.lastError = err
+		if lifecycleCtx.Err() != nil {
+			return err
+		}
+		t.storeFailure(err)
 		return err
 	} else if len(t.servers) == 0 {
-		t.lastError = E.New("dhcp: empty DNS servers response")
-		return t.lastError
+		err = E.New("dhcp: empty DNS servers response")
+		t.storeFailure(err)
+		return err
 	} else {
 		t.lastError = nil
+		t.updatedAt = time.Now()
 		return nil
+	}
+}
+
+func (t *Transport) notifyBindInterfaceUpdate(interfaces []control.Interface) {
+	var bindInterface *control.Interface
+	bindInterfaceIndex := slices.IndexFunc(interfaces, func(it control.Interface) bool {
+		return it.Name == t.interfaceName && it.Flags&net.FlagUp != 0
+	})
+	if bindInterfaceIndex != -1 {
+		bindInterface = &interfaces[bindInterfaceIndex]
+	}
+	t.transportLock.Lock()
+	previous := t.bindInterface.Load()
+	var changed bool
+	if previous == nil || bindInterface == nil {
+		changed = (previous == nil) != (bindInterface == nil)
+	} else {
+		changed = !previous.Equals(*bindInterface)
+	}
+	if changed {
+		t.bindInterface.Store(bindInterface)
+	}
+	t.transportLock.Unlock()
+	lifecycleCtx := t.lifecycleContext()
+	if changed && (lifecycleCtx == nil || lifecycleCtx.Err() == nil) {
+		t.interfaceUpdated(bindInterface, 0)
 	}
 }
 
 func (t *Transport) interfaceUpdated(defaultInterface *control.Interface, flags int) {
 	t.transportLock.Lock()
+	t.updatedAt = time.Time{}
+	t.lastError = nil
+	t.servers = nil
+	t.search = nil
+	t.closeServerTransports()
 	err := t.updateServers()
 	t.transportLock.Unlock()
 	if err != nil {
@@ -331,11 +452,15 @@ func (t *Transport) fetchServers0(ctx context.Context, iface *control.Interface)
 		err        error
 	)
 	for range 5 {
-		packetConn, err = listener.ListenPacket(t.ctx, "udp4", listenAddr)
+		packetConn, err = listener.ListenPacket(ctx, "udp4", listenAddr)
 		if err == nil || !errors.Is(err, syscall.EADDRINUSE) {
 			break
 		}
-		time.Sleep(time.Second)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
 	}
 	if err != nil {
 		return err
@@ -357,8 +482,8 @@ func (t *Transport) fetchServers0(ctx context.Context, iface *control.Interface)
 	}
 
 	var group task.Group
-	group.Append0(func(ctx context.Context) error {
-		return t.fetchServersResponse(iface, packetConn, discovery.TransactionID)
+	group.Append0(func(_ context.Context) error {
+		return t.fetchServersResponse(ctx, iface, packetConn, discovery.TransactionID)
 	})
 	group.Cleanup(func() {
 		packetConn.Close()
@@ -366,7 +491,7 @@ func (t *Transport) fetchServers0(ctx context.Context, iface *control.Interface)
 	return group.Run(ctx)
 }
 
-func (t *Transport) fetchServersResponse(iface *control.Interface, packetConn net.PacketConn, transactionID dhcpv4.TransactionID) error {
+func (t *Transport) fetchServersResponse(ctx context.Context, iface *control.Interface, packetConn net.PacketConn, transactionID dhcpv4.TransactionID) error {
 	buffer := buf.NewSize(dhcpv4.MaxMessageSize)
 	defer buffer.Release()
 
@@ -396,11 +521,15 @@ func (t *Transport) fetchServersResponse(iface *control.Interface, packetConn ne
 			continue
 		}
 
-		return t.recreateServers(iface, dhcpPacket)
+		return t.recreateServers(ctx, iface, dhcpPacket)
 	}
 }
 
-func (t *Transport) recreateServers(iface *control.Interface, dhcpPacket *dhcpv4.DHCPv4) error {
+func (t *Transport) recreateServers(ctx context.Context, iface *control.Interface, dhcpPacket *dhcpv4.DHCPv4) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	t.search = nil
 	searchList := dhcpPacket.DomainSearch()
 	if searchList != nil && len(searchList.Labels) > 0 {
 		t.search = common.Filter(common.Map(searchList.Labels, mDNS.Fqdn), func(it string) bool {
