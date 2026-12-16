@@ -92,6 +92,7 @@ func getACMENextProtos(provider adapter.CertificateProvider) []string {
 type STDServerConfig struct {
 	ctx                   context.Context
 	access                sync.RWMutex
+	reloadAccess          sync.Mutex
 	config                *tls.Config
 	handshakeTimeout      time.Duration
 	logger                log.Logger
@@ -271,6 +272,8 @@ func (c *STDServerConfig) startWatcher() error {
 }
 
 func (c *STDServerConfig) certificateUpdated(path string) error {
+	c.reloadAccess.Lock()
+	defer c.reloadAccess.Unlock()
 	if path == c.certificatePath || path == c.keyPath {
 		switch path {
 		case c.certificatePath:
@@ -457,12 +460,15 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 			tlsConfig.Certificates = []tls.Certificate{keyPair}
 		}
 	}
-	if len(options.ClientCertificate) > 0 || len(options.ClientCertificatePath) > 0 {
+	if len(options.ClientCertificate) > 0 || len(options.ClientCertificatePath) > 0 || len(options.ClientCertificatePublicKeySHA256) > 0 {
 		if tlsConfig.ClientAuth == tls.NoClientCert {
 			tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
 		}
 	}
 	if tlsConfig.ClientAuth == tls.VerifyClientCertIfGiven || tlsConfig.ClientAuth == tls.RequireAndVerifyClientCert {
+		if len(options.ClientCertificatePublicKeySHA256) > 0 && (len(options.ClientCertificate) > 0 || len(options.ClientCertificatePath) > 0) {
+			return nil, E.New("client_certificate_public_key_sha256 is conflict with client_certificate or client_certificate_path")
+		}
 		if len(options.ClientCertificate) > 0 {
 			clientCertificateCA := x509.NewCertPool()
 			if !clientCertificateCA.AppendCertsFromPEM([]byte(strings.Join(options.ClientCertificate, "\n"))) {
