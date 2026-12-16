@@ -196,7 +196,7 @@ generated_drift() {
   CGO_ENABLED=0 go run -mod=readonly -tags "$tags" -ldflags "$ldflags" \
     ./cmd/sidera schema -o docs/schema.json
   CGO_ENABLED=0 go run -mod=readonly \
-    -tags "$tags,generate,generate_completions" -ldflags "$ldflags" ./cmd/sidera
+    -tags "$tags,generate_completions" -ldflags "$ldflags" ./cmd/sidera
 
   git diff --exit-code -- docs/schema.json release/completions || status=$?
   for file in docs/schema.json release/completions/sidera.bash \
