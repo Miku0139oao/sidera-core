@@ -156,3 +156,103 @@ func TestReplacementCloseFailureRetainsOutboundOwnership(t *testing.T) {
 		t.Fatalf("Start after Close = %v, want os.ErrClosed", err)
 	}
 }
+
+type managerTestEndpointManager struct {
+	adapter.EndpointManager
+	endpoint adapter.Endpoint
+}
+
+func (m *managerTestEndpointManager) Get(tag string) (adapter.Endpoint, bool) {
+	if m.endpoint != nil && m.endpoint.Tag() == tag {
+		return m.endpoint, true
+	}
+	return nil, false
+}
+
+func TestInitializeCreatesImplicitFallbackOutbound(t *testing.T) {
+	manager := NewManager(log.NewNOPFactory().Logger(), nil, nil, "")
+	fallback := &managerTestOutbound{tag: "direct"}
+	started := 0
+	fallback.startFunc = func(adapter.StartStage) error {
+		started++
+		return nil
+	}
+	fallbackCalls := 0
+	err := manager.Initialize(func() (adapter.Outbound, error) {
+		fallbackCalls++
+		return fallback, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manager.Default() != fallback {
+		t.Fatal("implicit fallback was not published as default outbound")
+	}
+	if current, loaded := manager.Outbound("direct"); !loaded || current != fallback {
+		t.Fatal("implicit fallback was not registered by tag")
+	}
+	if len(manager.outbounds) != 1 {
+		t.Fatalf("outbounds length = %d, want 1", len(manager.outbounds))
+	}
+	if fallbackCalls != 1 {
+		t.Fatalf("fallback call count = %d, want 1", fallbackCalls)
+	}
+	if err = manager.Start(adapter.StartStateStart); err != nil {
+		t.Fatal(err)
+	}
+	if fallbackCalls != 1 {
+		t.Fatalf("Start recreated the fallback outbound: fallback call count = %d", fallbackCalls)
+	}
+	if started != 1 {
+		t.Fatalf("fallback start count = %d, want 1", started)
+	}
+	if err = manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if fallback.closed != 1 {
+		t.Fatalf("fallback close count = %d, want 1", fallback.closed)
+	}
+}
+
+func TestInitializeResolvesDefaultEndpoint(t *testing.T) {
+	endpoint := &managerTestOutbound{tag: "ep"}
+	endpointManager := &managerTestEndpointManager{endpoint: endpoint}
+	manager := NewManager(log.NewNOPFactory().Logger(), nil, endpointManager, "ep")
+	fallbackCalls := 0
+	err := manager.Initialize(func() (adapter.Outbound, error) {
+		fallbackCalls++
+		return &managerTestOutbound{tag: "direct"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manager.Default() != endpoint {
+		t.Fatal("default endpoint was not published as default outbound")
+	}
+	if fallbackCalls != 0 {
+		t.Fatalf("fallback was created when a default endpoint exists: calls = %d", fallbackCalls)
+	}
+	if len(manager.outbounds) != 0 {
+		t.Fatalf("endpoint was appended to outbounds: length = %d", len(manager.outbounds))
+	}
+	if err = manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInitializeRejectsMissingDefaultEndpoint(t *testing.T) {
+	manager := NewManager(log.NewNOPFactory().Logger(), nil, &managerTestEndpointManager{}, "missing")
+	err := manager.Initialize(func() (adapter.Outbound, error) {
+		return nil, errors.New("unexpected fallback")
+	})
+	if err == nil || err.Error() != "default outbound not found: missing" {
+		t.Fatalf("Initialize error = %v, want missing default endpoint error", err)
+	}
+	noEndpointManager := NewManager(log.NewNOPFactory().Logger(), nil, nil, "missing")
+	err = noEndpointManager.Initialize(func() (adapter.Outbound, error) {
+		return nil, errors.New("unexpected fallback")
+	})
+	if err == nil || err.Error() != "default outbound not found: missing" {
+		t.Fatalf("Initialize error without endpoint manager = %v, want missing default endpoint error", err)
+	}
+}

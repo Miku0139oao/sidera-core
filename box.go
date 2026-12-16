@@ -436,7 +436,7 @@ func New(options Options) (result *Box, resultErr error) {
 			return nil, E.Cause(err, "initialize certificate provider[", i, "]")
 		}
 	}
-	outboundManager.Initialize(func() (adapter.Outbound, error) {
+	err = outboundManager.Initialize(func() (adapter.Outbound, error) {
 		return direct.NewOutbound(
 			ctx,
 			router,
@@ -445,6 +445,13 @@ func New(options Options) (result *Box, resultErr error) {
 			option.DirectOutboundOptions{},
 		)
 	})
+	if err != nil {
+		return nil, E.Cause(err, "initialize outbound manager")
+	}
+	err = router.ValidateRuleActions()
+	if err != nil {
+		return nil, E.Cause(err, "initialize router")
+	}
 	dnsTransportManager.Initialize(func() (adapter.DNSTransport, error) {
 		return dnsTransportRegistry.CreateDNSTransport(
 			ctx,
