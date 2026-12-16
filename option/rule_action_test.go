@@ -27,3 +27,11 @@ func TestDNSRuleActionRespondRejectsUnknownFields(t *testing.T) {
 	err := json.UnmarshalContext(context.Background(), []byte(`{"action":"respond","disable_cache":true}`), &action)
 	require.ErrorContains(t, err, "unknown field")
 }
+
+func TestRuleActionDirectUnmarshalJSONRejected(t *testing.T) {
+	t.Parallel()
+
+	var action RuleAction
+	err := json.UnmarshalContext(context.Background(), []byte(`{"action":"direct"}`), &action)
+	require.ErrorContains(t, err, "unknown rule action: direct")
+}
