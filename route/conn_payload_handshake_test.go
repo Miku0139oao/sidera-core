@@ -23,6 +23,19 @@ type handshakeTestConn struct {
 
 func (c *handshakeTestConn) NeedHandshakeForWrite() bool { return c.needHandshake }
 
+type handshakeTestReadSignalConn struct {
+	net.Conn
+	readStarted chan struct{}
+	readOnce    sync.Once
+}
+
+func (c *handshakeTestReadSignalConn) Read(p []byte) (int, error) {
+	c.readOnce.Do(func() {
+		close(c.readStarted)
+	})
+	return c.Conn.Read(p)
+}
+
 type handshakeTestRecordingConn struct {
 	access  sync.Mutex
 	writes  [][]byte
@@ -90,17 +103,24 @@ type kickWriteHandshakeResult struct {
 func TestKickWriteHandshakeWaitsForClientPayload(t *testing.T) {
 	t.Parallel()
 	manager := NewConnectionManager(log.NewNOPFactory().NewLogger("connection-test"))
+	// A loaded runner must not expire the read deadline before the peer writes.
+	manager.readPayloadTimeout = 30 * time.Second
 	clientPeer, clientConn := net.Pipe()
 	defer clientConn.Close()
+	clientSource := &handshakeTestReadSignalConn{Conn: clientConn, readStarted: make(chan struct{})}
 	destinationRecorder := &handshakeTestRecordingConn{}
 	destination := &handshakeTestConn{Conn: destinationRecorder, needHandshake: true}
 	var done atomic.Bool
 	resultCh := make(chan kickWriteHandshakeResult, 1)
 	go func() {
-		closed, sourceEOF := manager.kickWriteHandshake(t.Context(), clientConn, destination, true, false, &done, nil)
+		closed, sourceEOF := manager.kickWriteHandshake(t.Context(), clientSource, destination, true, false, &done, nil)
 		resultCh <- kickWriteHandshakeResult{closed: closed, sourceEOF: sourceEOF}
 	}()
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-clientSource.readStarted:
+	case <-time.After(time.Second):
+		t.Fatal("kickWriteHandshake did not wait for the client payload")
+	}
 	require.Zero(t, destinationRecorder.writeCount())
 	select {
 	case result := <-resultCh:

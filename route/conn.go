@@ -42,6 +42,11 @@ type ConnectionManager struct {
 	operationGroup sync.WaitGroup
 	relayGroup     sync.WaitGroup
 	closed         bool
+
+	// readPayloadTimeout overrides C.ReadPayloadTimeout for early-connection
+	// handshake payload reads and writes when non-zero. Tests use it to keep
+	// scheduling delays from expiring the deadline; production leaves it zero.
+	readPayloadTimeout time.Duration
 }
 
 func NewConnectionManager(logger logger.ContextLogger) *ConnectionManager {
@@ -687,6 +692,10 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 	if !N.NeedHandshakeForWrite(destination) {
 		return false, false
 	}
+	payloadTimeout := m.readPayloadTimeout
+	if payloadTimeout <= 0 {
+		payloadTimeout = C.ReadPayloadTimeout
+	}
 	sourceReader, readCounters := N.UnwrapCountReader(source, nil)
 	destinationWriter, writeCounters := N.UnwrapCountWriter(destination, nil)
 	var (
@@ -697,7 +706,7 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 	if cachedReader, ok := sourceReader.(N.CachedReader); ok {
 		payload = cachedReader.ReadCached()
 	}
-	if payload == nil && waitPayload && source.SetReadDeadline(time.Now().Add(C.ReadPayloadTimeout)) == nil {
+	if payload == nil && waitPayload && source.SetReadDeadline(time.Now().Add(payloadTimeout)) == nil {
 		sourceReader, readCounters = N.UnwrapCountReader(source, nil)
 		payload = buf.NewPacket()
 		_, err = payload.ReadOnceFrom(sourceReader)
@@ -731,7 +740,7 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 			return false, sourceEOF
 		}
 	default:
-		_ = destination.SetWriteDeadline(time.Now().Add(C.ReadPayloadTimeout))
+		_ = destination.SetWriteDeadline(time.Now().Add(payloadTimeout))
 		_, err = destinationWriter.Write(nil)
 		_ = destination.SetWriteDeadline(time.Time{})
 		if err == nil || E.IsMulti(err, os.ErrInvalid, context.DeadlineExceeded, io.EOF) || E.IsTimeout(err) {
