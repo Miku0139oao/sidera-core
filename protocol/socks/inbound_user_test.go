@@ -70,8 +70,9 @@ func reportHandshakeSuccess(conn net.Conn) {
 // the inbound captured its per-connection authenticator snapshot.
 type signalReadConn struct {
 	net.Conn
-	once   sync.Once
-	signal chan struct{}
+	localAddr net.Addr
+	once      sync.Once
+	signal    chan struct{}
 }
 
 func newSignalReadConn(conn net.Conn) *signalReadConn {
@@ -81,6 +82,13 @@ func newSignalReadConn(conn net.Conn) *signalReadConn {
 func (c *signalReadConn) Read(p []byte) (int, error) {
 	c.once.Do(func() { close(c.signal) })
 	return c.Conn.Read(p)
+}
+
+func (c *signalReadConn) LocalAddr() net.Addr {
+	if c.localAddr != nil {
+		return c.localAddr
+	}
+	return c.Conn.LocalAddr()
 }
 
 func detourContext(metadataUser string, authUser string) context.Context {
@@ -95,6 +103,32 @@ func startPendingConnection(t *testing.T, inbound *Inbound, ctx context.Context,
 	t.Helper()
 	serverConn, clientConn := net.Pipe()
 	signalConn := newSignalReadConn(serverConn)
+	t.Cleanup(func() {
+		clientConn.Close()
+		serverConn.Close()
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		inbound.NewConnection(ctx, signalConn, metadata, nil)
+	}()
+	select {
+	case <-signalConn.signal:
+	case <-time.After(5 * time.Second):
+		t.Fatal("inbound did not start reading the connection")
+	}
+	return clientConn, done
+}
+
+// startPendingPacketConnection wraps the server side of a net.Pipe so the test
+// observes when NewConnection starts its first read, after the per-connection
+// authenticator snapshot has been captured and before the SOCKS5 UDP ASSOCIATE
+// handshake and first datagram are processed.
+func startPendingPacketConnection(t *testing.T, inbound *Inbound, ctx context.Context, metadata adapter.InboundContext) (net.Conn, <-chan struct{}) {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	signalConn := newSignalReadConn(serverConn)
+	signalConn.localAddr = &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1080}
 	t.Cleanup(func() {
 		clientConn.Close()
 		serverConn.Close()
@@ -288,4 +322,66 @@ func TestStreamUserPacketConnectionUsesSnapshot(t *testing.T) {
 	inbound.streamUserPacketConnection(ctx, packetConn, adapter.InboundContext{User: "outer"}, nil, nil)
 	metadata = requireConnectionMetadata(t, router.packetMetadata)
 	require.Equal(t, "outer", metadata.User)
+}
+
+func completeUDPAssociate(t *testing.T, clientConn net.Conn, username string, password string) M.Socksaddr {
+	t.Helper()
+	response, err := singSocks.ClientHandshake5(clientConn, socks5.CommandUDPAssociate, M.ParseSocksaddr("127.0.0.1:0"), username, password)
+	require.NoError(t, err)
+	require.Equal(t, socks5.ReplyCodeSuccess, response.ReplyCode)
+	require.True(t, response.Bind.IsValid())
+	return response.Bind
+}
+
+func sendUDPAssociateDatagram(t *testing.T, bind M.Socksaddr) {
+	t.Helper()
+	udpConn, err := net.DialUDP("udp", nil, bind.UDPAddr())
+	require.NoError(t, err)
+	t.Cleanup(func() { udpConn.Close() })
+	domain := "example.com"
+	datagram := []byte{0x00, 0x00, 0x00, 0x03, byte(len(domain))}
+	datagram = append(datagram, []byte(domain)...)
+	datagram = append(datagram, 0x01, 0xBB, 'p', 'i', 'n', 'g')
+	_, err = udpConn.Write(datagram)
+	require.NoError(t, err)
+}
+
+func TestUDPAssociateManagedUserHotUpdateKeepsSnapshot(t *testing.T) {
+	t.Run("usersAddedDuringHandshake", func(t *testing.T) {
+		router := newUserCaptureRouter()
+		inbound := newTestInbound(t, router, nil)
+
+		clientConn, done := startPendingPacketConnection(t, inbound, detourContext("outer", "raw-credential"), adapter.InboundContext{User: "outer"})
+		require.NoError(t, inbound.UpdateManagedUsers([]adapter.ManagedUser{{Name: "alice", Password: "secret"}}))
+
+		bind := completeUDPAssociate(t, clientConn, "", "")
+		sendUDPAssociateDatagram(t, bind)
+
+		metadata := requireConnectionMetadata(t, router.packetMetadata)
+		require.Equal(t, "test", metadata.Inbound)
+		require.Equal(t, C.TypeSOCKS, metadata.InboundType)
+		require.Equal(t, "outer", metadata.User)
+		require.Equal(t, M.ParseSocksaddr("example.com:443"), metadata.Destination)
+		require.Equal(t, M.Socksaddr{Addr: bind.Addr, Port: bind.Port}, metadata.OriginDestination)
+		requireDone(t, done)
+	})
+
+	t.Run("usersRemovedDuringHandshake", func(t *testing.T) {
+		router := newUserCaptureRouter()
+		inbound := newTestInbound(t, router, []auth.User{{Username: "alice", Password: "secret"}})
+
+		clientConn, done := startPendingPacketConnection(t, inbound, detourContext("outer", "raw-credential"), adapter.InboundContext{User: "outer"})
+		require.NoError(t, inbound.UpdateManagedUsers(nil))
+
+		bind := completeUDPAssociate(t, clientConn, "alice", "secret")
+		sendUDPAssociateDatagram(t, bind)
+
+		metadata := requireConnectionMetadata(t, router.packetMetadata)
+		require.Equal(t, "test", metadata.Inbound)
+		require.Equal(t, C.TypeSOCKS, metadata.InboundType)
+		require.Equal(t, "alice", metadata.User)
+		require.Equal(t, M.ParseSocksaddr("example.com:443"), metadata.Destination)
+		require.Equal(t, M.Socksaddr{Addr: bind.Addr, Port: bind.Port}, metadata.OriginDestination)
+		requireDone(t, done)
+	})
 }
