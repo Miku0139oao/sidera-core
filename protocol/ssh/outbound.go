@@ -128,7 +128,7 @@ func randomVersion() string {
 	return version
 }
 
-func (s *Outbound) connect() (*ssh.Client, error) {
+func (s *Outbound) connect() (client *ssh.Client, err error) {
 	if s.client != nil {
 		return s.client, nil
 	}
@@ -144,6 +144,19 @@ func (s *Outbound) connect() (*ssh.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(s.ctx, C.TCPTimeout)
+	defer cancel()
+	stopContext := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer func() {
+		if !stopContext() {
+			s.client = nil
+			s.clientConn = nil
+			client = nil
+			err = E.Cause(ctx.Err(), "connect to ssh server")
+		}
+	}()
 	config := &ssh.ClientConfig{
 		User:              s.user,
 		Auth:              s.authMethod,
@@ -177,19 +190,22 @@ func (s *Outbound) connect() (*ssh.Client, error) {
 		return nil, E.Cause(err, "connect to ssh server")
 	}
 
-	client := ssh.NewClient(clientConn, chans, reqs)
+	successClient := ssh.NewClient(clientConn, chans, reqs)
+	client = successClient
 
 	s.clientConn = conn
-	s.client = client
+	s.client = successClient
 
-	go func() {
-		client.Wait()
+	go func(c *ssh.Client) {
+		c.Wait()
 		conn.Close()
 		s.clientAccess.Lock()
-		s.client = nil
-		s.clientConn = nil
+		if s.client == c {
+			s.client = nil
+			s.clientConn = nil
+		}
 		s.clientAccess.Unlock()
-	}()
+	}(successClient)
 
 	return client, nil
 }
