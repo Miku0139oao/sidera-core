@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -13,6 +15,34 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 )
+
+// requireTProxySocketAccess skips tests that create write-back sockets. On
+// Linux they set IP_TRANSPARENT, which requires CAP_NET_ADMIN, so unprivileged
+// runs must opt in (CI runs unix tests with `go test -exec sudo`).
+func requireTProxySocketAccess(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		t.Skip("tproxy socket tests require root/CAP_NET_ADMIN on unix; re-run with `go test -exec sudo`")
+	}
+}
+
+// testTemporaryDestination returns a loopback destination distinct from the
+// writer destination (127.0.0.1:0). An ephemeral port is used instead of a
+// privileged one, and 127.0.0.1 instead of 127.0.0.2 because the latter is not
+// assigned to the loopback interface on macOS by default.
+func testTemporaryDestination(t *testing.T) M.Socksaddr {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addrPort := conn.LocalAddr().(*net.UDPAddr).AddrPort()
+	err = conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return M.SocksaddrFrom(addrPort.Addr(), addrPort.Port())
+}
 
 func testUDPSource(t *testing.T) netip.AddrPort {
 	t.Helper()
@@ -64,10 +94,11 @@ func TestTProxyPacketWriterClosed(t *testing.T) {
 }
 
 func TestTProxyPacketWriterTemporaryDestination(t *testing.T) {
+	requireTProxySocketAccess(t)
 	source := testUDPSource(t)
 	destination := M.SocksaddrFrom(netip.MustParseAddr("127.0.0.1"), 0)
 	w := newTestTProxyWriter(t, source, destination)
-	otherDestination := M.SocksaddrFrom(netip.MustParseAddr("127.0.0.1"), 1)
+	otherDestination := testTemporaryDestination(t)
 	err := w.WritePacket(testBuffer(), otherDestination)
 	if err != nil {
 		t.Fatal(err)
@@ -89,6 +120,7 @@ func TestTProxyPacketWriterTemporaryDestination(t *testing.T) {
 }
 
 func TestTProxyPacketWriterWriteErrorRetainsConn(t *testing.T) {
+	requireTProxySocketAccess(t)
 	source := testUDPSource(t)
 	destination := M.SocksaddrFrom(netip.MustParseAddr("127.0.0.1"), 0)
 	w := newTestTProxyWriter(t, source, destination)
@@ -115,6 +147,7 @@ func TestTProxyPacketWriterWriteErrorRetainsConn(t *testing.T) {
 }
 
 func TestTProxyPacketWriterConcurrentClose(t *testing.T) {
+	requireTProxySocketAccess(t)
 	for range 10 {
 		source := testUDPSource(t)
 		destination := M.SocksaddrFrom(netip.MustParseAddr("127.0.0.1"), 0)
