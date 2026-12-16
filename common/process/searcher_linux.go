@@ -58,20 +58,19 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 	processInfo := &adapter.ConnectionOwner{
 		UserId: int32(uid),
 	}
-	processPath, err := s.processPathCache.findProcessPath(inode, uid)
+	processPaths, err := s.processPathCache.findProcessPaths(inode, uid)
 	if err != nil {
 		s.logger.DebugContext(ctx, "find process path: ", err)
 	} else {
-		processInfo.ProcessPath = processPath
+		processInfo.ProcessPaths = processPaths
+		if len(processPaths) > 0 {
+			processInfo.ProcessPath = processPaths[0]
+		}
 	}
 	return processInfo, nil
 }
 
-func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.AddrPort, destination netip.AddrPort) (inode, uid uint32, err error) {
-	family, protocol, err := socketDiagSettings(network, source)
-	if err != nil {
-		return 0, 0, err
-	}
+func (s *linuxSearcher) querySocketDiagFamily(family, protocol uint8, source netip.AddrPort, destination netip.AddrPort) (inode, uid uint32, err error) {
 	conn := s.diagConns[socketDiagConnIndex(family, protocol)]
 	if conn == nil {
 		return 0, 0, E.New("missing socket diag connection for family=", family, " protocol=", protocol)
@@ -85,5 +84,27 @@ func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.Addr
 			return 0, 0, err
 		}
 	}
-	return querySocketDiagOnce(family, protocol, source)
+	return dumpSocketDiag(family, protocol, source, destination)
+}
+
+func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.AddrPort, destination netip.AddrPort) (inode, uid uint32, err error) {
+	source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
+	destination = netip.AddrPortFrom(destination.Addr().Unmap(), destination.Port())
+	family, protocol, err := socketDiagSettings(network, source)
+	if err != nil {
+		return 0, 0, err
+	}
+	inode, uid, err = s.querySocketDiagFamily(family, protocol, source, destination)
+	if err == nil || !errors.Is(err, ErrNotFound) || !source.Addr().Is4() {
+		return inode, uid, err
+	}
+	// A dual-stack IPv6 socket connected to an IPv4 endpoint (for example from
+	// Java or .NET) is listed in the AF_INET6 table with the v4-mapped local
+	// address, so retry there with mapped endpoints before giving up.
+	mappedSource := netip.AddrPortFrom(netip.AddrFrom16(source.Addr().As16()), source.Port())
+	var mappedDestination netip.AddrPort
+	if destination.IsValid() && destination.Addr().Is4() {
+		mappedDestination = netip.AddrPortFrom(netip.AddrFrom16(destination.Addr().As16()), destination.Port())
+	}
+	return s.querySocketDiagFamily(syscall.AF_INET6, protocol, mappedSource, mappedDestination)
 }

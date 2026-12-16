@@ -38,12 +38,21 @@ func NewProcessPathRegexItem(expressions []string) (*ProcessPathRegexItem, error
 }
 
 func (r *ProcessPathRegexItem) Match(metadata *adapter.InboundContext) bool {
-	if metadata.ProcessInfo == nil || metadata.ProcessInfo.ProcessPath == "" {
+	if metadata.ProcessInfo == nil {
 		return false
 	}
-	for _, matcher := range r.matchers {
-		if matcher.MatchString(metadata.ProcessInfo.ProcessPath) {
-			return true
+	processPaths := metadata.ProcessInfo.ProcessPaths
+	if len(processPaths) == 0 {
+		if metadata.ProcessInfo.ProcessPath == "" {
+			return false
+		}
+		processPaths = []string{metadata.ProcessInfo.ProcessPath}
+	}
+	for _, processPath := range processPaths {
+		for _, matcher := range r.matchers {
+			if matcher.MatchString(processPath) {
+				return true
+			}
 		}
 	}
 	return false

@@ -1,6 +1,7 @@
 package rule
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
@@ -28,6 +29,11 @@ func NewProcessPathItem(processNameList []string) *ProcessPathItem {
 func (r *ProcessPathItem) Match(metadata *adapter.InboundContext) bool {
 	if metadata.ProcessInfo == nil {
 		return false
+	}
+	if slices.ContainsFunc(metadata.ProcessInfo.ProcessPaths, func(processPath string) bool {
+		return r.processMap[processPath]
+	}) {
+		return true
 	}
 	if metadata.ProcessInfo.ProcessPath != "" && r.processMap[metadata.ProcessInfo.ProcessPath] {
 		return true

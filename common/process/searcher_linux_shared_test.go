@@ -58,3 +58,24 @@ func addrPortFromUDPAddr(t *testing.T, addr net.Addr) netip.AddrPort {
 
 	return netip.AddrPortFrom(ip.Unmap(), uint16(udpAddr.Port))
 }
+
+func TestProcessPathAllUsersFallback(t *testing.T) {
+	t.Parallel()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer conn.Close()
+	inode := socketInode(t, conn)
+	executable, err := os.Executable()
+	require.NoError(t, err)
+
+	processPaths, err := buildProcessPathByUIDCache(processPathsAllUsers)
+	require.NoError(t, err)
+	require.Equal(t, []string{executable}, processPaths[inode])
+
+	// A socket looked up under a uid that does not own it falls through to the
+	// all-users scan instead of failing.
+	cache := newUIDProcessPathCache(time.Second)
+	paths, err := cache.findProcessPaths(inode, uint32(os.Getuid())+1)
+	require.NoError(t, err)
+	require.Equal(t, []string{executable}, paths)
+}
