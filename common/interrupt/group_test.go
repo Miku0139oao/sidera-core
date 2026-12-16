@@ -54,6 +54,30 @@ func (c *recordingConn) Close() error {
 	return nil
 }
 
+type minimalPacketConn struct {
+	written []M.Socksaddr
+	closed  bool
+}
+
+func (c *minimalPacketConn) ReadPacket(*buf.Buffer) (M.Socksaddr, error) {
+	return M.Socksaddr{}, nil
+}
+
+func (c *minimalPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	c.written = append(c.written, destination)
+	return nil
+}
+
+func (c *minimalPacketConn) Close() error {
+	c.closed = true
+	return nil
+}
+
+func (c *minimalPacketConn) LocalAddr() net.Addr              { return nil }
+func (c *minimalPacketConn) SetDeadline(time.Time) error      { return nil }
+func (c *minimalPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *minimalPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
 func TestGroupPacketConnPreservesDomainDestination(t *testing.T) {
 	group := NewGroup()
 	raw := &recordingPacketConn{}
@@ -68,6 +92,22 @@ func TestGroupPacketConnPreservesDomainDestination(t *testing.T) {
 	require.Len(t, raw.written, 1)
 	require.Equal(t, destination, raw.written[0])
 	group.Interrupt(false)
+	require.True(t, raw.closed)
+}
+
+func TestGroupWrapPacketConnAdaptsMinimalPacketConn(t *testing.T) {
+	group := NewGroup()
+	raw := &minimalPacketConn{}
+	conn := group.WrapPacketConn(raw, true)
+	destination := M.Socksaddr{Fqdn: "example.com", Port: 443}
+	buffer := buf.NewPacket()
+	err := conn.WritePacket(buffer, destination)
+	buffer.Release()
+	require.NoError(t, err)
+	require.Equal(t, []M.Socksaddr{destination}, raw.written)
+	group.Interrupt(false)
+	require.False(t, raw.closed)
+	group.Interrupt(true)
 	require.True(t, raw.closed)
 }
 
