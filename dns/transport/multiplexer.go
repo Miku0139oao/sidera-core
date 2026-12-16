@@ -72,7 +72,8 @@ func newQueryMultiplexerGeneration() *queryMultiplexerGeneration {
 
 type multiplexConn struct {
 	net.Conn
-	readEpoch atomic.Uint64
+	readEpoch   atomic.Uint64
+	writeAccess sync.Mutex
 }
 
 type queryMultiplexerReadError struct {
@@ -436,7 +437,9 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 			callback(nil, err)
 			return
 		}
+		conn.writeAccess.Lock()
 		writeErr := m.options.write(conn, message, queryId)
+		conn.writeAccess.Unlock()
 		if writeErr == nil {
 			return
 		}
