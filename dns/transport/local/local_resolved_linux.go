@@ -50,12 +50,23 @@ func isSystemdResolvedManaged() bool {
 	return false
 }
 
+// resolvedSystemBus is the subset of *dbus.Conn used by the resolver. It is an
+// interface so Start's cleanup path can be tested without a live system bus.
+type resolvedSystemBus interface {
+	AddMatchSignal(options ...dbus.MatchOption) error
+	Signal(ch chan<- *dbus.Signal)
+	Object(dest string, path dbus.ObjectPath) dbus.BusObject
+	Close() error
+}
+
+var _ resolvedSystemBus = (*dbus.Conn)(nil)
+
 type DBusResolvedResolver struct {
 	ctx               context.Context
 	logger            logger.ContextLogger
 	interfaceMonitor  tun.DefaultInterfaceMonitor
 	interfaceCallback *list.Element[tun.DefaultInterfaceUpdateCallback]
-	systemBus         *dbus.Conn
+	systemBus         resolvedSystemBus
 	savedServerSet    atomic.Pointer[resolvedServerSet]
 	closeOnce         sync.Once
 }
@@ -101,6 +112,8 @@ func (t *DBusResolvedResolver) Start() error {
 		dbus.WithMatchArg(0, "org.freedesktop.resolve1"),
 	)
 	if err != nil {
+		// Close unregisters the interface callback and the private bus connection.
+		_ = t.Close()
 		return E.Cause(err, "configure resolved restart listener")
 	}
 	err = t.systemBus.AddMatchSignal(
@@ -110,6 +123,7 @@ func (t *DBusResolvedResolver) Start() error {
 		dbus.WithMatchArg(0, "org.freedesktop.resolve1.Manager"),
 	)
 	if err != nil {
+		_ = t.Close()
 		return E.Cause(err, "configure resolved properties listener")
 	}
 	signalChan := make(chan *dbus.Signal, 1)
@@ -289,7 +303,7 @@ func (t *DBusResolvedResolver) checkResolved(ctx context.Context) (*resolvedServ
 	if defaultInterface == nil {
 		return nil, E.New("missing default interface")
 	}
-	call := dbusObject.(*dbus.Object).CallWithContext(
+	call := dbusObject.CallWithContext(
 		ctx,
 		"org.freedesktop.resolve1.Manager.GetLink",
 		0,
