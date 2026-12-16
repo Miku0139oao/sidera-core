@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -41,6 +42,11 @@ type ConnectionManager struct {
 	operationGroup sync.WaitGroup
 	relayGroup     sync.WaitGroup
 	closed         bool
+
+	// readPayloadTimeout overrides C.ReadPayloadTimeout for early-connection
+	// handshake payload reads and writes when non-zero. Tests use it to keep
+	// scheduling delays from expiring the deadline; production leaves it zero.
+	readPayloadTimeout time.Duration
 }
 
 func NewConnectionManager(logger logger.ContextLogger) *ConnectionManager {
@@ -225,6 +231,36 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 	}()
 }
 
+// packetRejectDrainTimeout controls how long a rejected packet connection is
+// drained before its failure is reported. It mirrors Xray's DropUDP inactivity
+// window and is a variable so tests can shorten it.
+var packetRejectDrainTimeout = func() time.Duration {
+	return time.Duration(30+rand.IntN(60)) * time.Second
+}
+
+// drainRejectedPacketConnection drains the inbound packet connection until it
+// stays idle for packetRejectDrainTimeout. An outbound returning
+// adapter.ErrPacketConnectionRejected deliberately dropped this flow (for
+// example VLESS Vision rejecting UDP/443), and draining first keeps shared
+// inbound packet connections from being torn down while the peer is still
+// sending packets.
+func drainRejectedPacketConnection(ctx context.Context, conn N.PacketConn) {
+	timeout := packetRejectDrainTimeout()
+	dropCtx, dropConn := canceler.NewPacketConn(ctx, conn, timeout)
+	stop := context.AfterFunc(dropCtx, func() {
+		conn.SetReadDeadline(time.Now())
+	})
+	defer stop()
+	for {
+		buffer := buf.NewPacket()
+		_, err := dropConn.ReadPacket(buffer)
+		buffer.Release()
+		if err != nil {
+			break
+		}
+	}
+}
+
 func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	operationCtx, operation, loaded := m.beginOperation(ctx)
 	if !loaded {
@@ -268,6 +304,12 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
 			err = E.Cause(err, "open packet connection to ", remoteString, dialerString)
+			if errors.Is(err, adapter.ErrPacketConnectionRejected) {
+				drainRejectedPacketConnection(ctx, conn)
+				N.CloseOnHandshakeFailure(conn, onClose, err)
+				m.logger.DebugContext(ctx, err)
+				return
+			}
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			m.logger.ErrorContext(ctx, err)
 			return
@@ -291,6 +333,12 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
 			err = E.Cause(err, "listen packet connection using ", dialerString)
+			if errors.Is(err, adapter.ErrPacketConnectionRejected) {
+				drainRejectedPacketConnection(ctx, conn)
+				N.CloseOnHandshakeFailure(conn, onClose, err)
+				m.logger.DebugContext(ctx, err)
+				return
+			}
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			m.logger.ErrorContext(ctx, err)
 			return
@@ -644,6 +692,10 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 	if !N.NeedHandshakeForWrite(destination) {
 		return false, false
 	}
+	payloadTimeout := m.readPayloadTimeout
+	if payloadTimeout <= 0 {
+		payloadTimeout = C.ReadPayloadTimeout
+	}
 	sourceReader, readCounters := N.UnwrapCountReader(source, nil)
 	destinationWriter, writeCounters := N.UnwrapCountWriter(destination, nil)
 	var (
@@ -654,7 +706,7 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 	if cachedReader, ok := sourceReader.(N.CachedReader); ok {
 		payload = cachedReader.ReadCached()
 	}
-	if payload == nil && waitPayload && source.SetReadDeadline(time.Now().Add(C.ReadPayloadTimeout)) == nil {
+	if payload == nil && waitPayload && source.SetReadDeadline(time.Now().Add(payloadTimeout)) == nil {
 		sourceReader, readCounters = N.UnwrapCountReader(source, nil)
 		payload = buf.NewPacket()
 		_, err = payload.ReadOnceFrom(sourceReader)
@@ -688,7 +740,7 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 			return false, sourceEOF
 		}
 	default:
-		_ = destination.SetWriteDeadline(time.Now().Add(C.ReadPayloadTimeout))
+		_ = destination.SetWriteDeadline(time.Now().Add(payloadTimeout))
 		_, err = destinationWriter.Write(nil)
 		_ = destination.SetWriteDeadline(time.Time{})
 		if err == nil || E.IsMulti(err, os.ErrInvalid, context.DeadlineExceeded, io.EOF) || E.IsTimeout(err) {

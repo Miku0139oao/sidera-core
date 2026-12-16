@@ -3,28 +3,21 @@ package group
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
+	"github.com/Miku0139oao/sidera-core/adapter/outbound"
 	"github.com/Miku0139oao/sidera-core/common/interrupt"
 	"github.com/Miku0139oao/sidera-core/common/urltest"
+	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+
 	"github.com/stretchr/testify/require"
 )
 
-type packetHandlerOutbound struct {
-	*stubGroupOutbound
-	called bool
-	conn   N.PacketConn
-}
-
-func (o *packetHandlerOutbound) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	o.called = true
-	o.conn = conn
-}
-
-func newPacketTestURLTest(connection adapter.ConnectionManager, outbound adapter.Outbound) *URLTest {
+func newPacketTestURLTest(connection adapter.ConnectionManager, outbounds ...adapter.Outbound) *URLTest {
 	return &URLTest{
 		logger:     logger.NOP(),
 		connection: connection,
@@ -32,33 +25,74 @@ func newPacketTestURLTest(connection adapter.ConnectionManager, outbound adapter
 			logger:              logger.NOP(),
 			history:             urltest.NewHistoryStorage(),
 			interruptGroup:      interrupt.NewGroup(),
-			outbounds:           []adapter.Outbound{outbound},
-			selectedOutboundUDP: outbound,
+			outbounds:           outbounds,
+			selectedOutboundUDP: outbounds[0],
 		},
 	}
 }
 
-func TestURLTestNewPacketConnectionForwardsHandler(t *testing.T) {
-	manager := &recordingConnectionManager{}
-	handler := &packetHandlerOutbound{stubGroupOutbound: newStubGroupOutbound("handler", nil, &recordingGroupPacketConn{})}
-	urlTest := newPacketTestURLTest(manager, handler)
-	conn := &recordingGroupPacketConn{}
-	metadata := adapter.InboundContext{Destination: M.Socksaddr{Fqdn: "example.com", Port: 443}}
-	urlTest.NewPacketConnection(context.Background(), conn, metadata, nil)
-	require.True(t, handler.called)
-	require.Same(t, conn, handler.conn)
-	require.Nil(t, manager.packetConnectionThis)
-}
-
-func TestURLTestNewPacketConnectionFallsBackToConnectionManager(t *testing.T) {
+func TestURLTestNewPacketConnectionWrapsInterruptGroup(t *testing.T) {
 	manager := &recordingConnectionManager{}
 	packetConn := &recordingGroupPacketConn{}
 	outbound := newStubGroupOutbound("plain", nil, packetConn)
 	urlTest := newPacketTestURLTest(manager, outbound)
-	conn := &recordingGroupPacketConn{}
 	metadata := adapter.InboundContext{Destination: M.Socksaddr{Fqdn: "example.com", Port: 443}}
-	urlTest.NewPacketConnection(context.Background(), conn, metadata, nil)
+	urlTest.NewPacketConnection(context.Background(), &recordingGroupPacketConn{}, metadata, nil)
 	require.Same(t, urlTest, manager.packetConnectionThis)
 	require.NoError(t, manager.dialErr)
 	require.NotNil(t, manager.packetConn)
+	require.NotSame(t, packetConn, manager.packetConn, "successful packet connection must be wrapped by the URLTest interrupt group")
+	require.Zero(t, packetConn.closeCount.Load())
+	urlTest.group.interruptGroup.Interrupt(true)
+	require.Equal(t, int32(1), packetConn.closeCount.Load())
+}
+
+func TestURLTestNewPacketConnectionRoutesRejectedDialThroughHistory(t *testing.T) {
+	rejectedErr := E.Cause(adapter.ErrPacketConnectionRejected, "Xray Vision rejects UDP/443")
+	metadata := adapter.InboundContext{Destination: M.Socksaddr{Fqdn: "example.com", Port: 443}}
+
+	t.Run("direct_member", func(t *testing.T) {
+		manager := &recordingConnectionManager{}
+		history := urltest.NewHistoryStorage()
+		rejected := newDialErrorOutbound("a", rejectedErr)
+		healthy := newStubGroupOutbound("b", nil, &recordingGroupPacketConn{})
+		urlTest := newPacketTestURLTest(manager, rejected, healthy)
+		urlTest.group.history = history
+		history.StoreURLTestHistory("a", &adapter.URLTestHistory{Time: time.Now(), Delay: 100})
+		history.StoreURLTestHistory("b", &adapter.URLTestHistory{Time: time.Now(), Delay: 20})
+
+		urlTest.NewPacketConnection(context.Background(), &recordingGroupPacketConn{}, metadata, nil)
+
+		require.Same(t, urlTest, manager.packetConnectionThis)
+		require.ErrorIs(t, manager.dialErr, adapter.ErrPacketConnectionRejected)
+		require.Nil(t, manager.packetConn)
+		require.Nil(t, history.LoadURLTestHistory("a"))
+		require.NotNil(t, history.LoadURLTestHistory("b"))
+		require.Same(t, healthy, urlTest.group.selected(N.NetworkUDP))
+	})
+	t.Run("nested_selector_member", func(t *testing.T) {
+		manager := &recordingConnectionManager{}
+		history := urltest.NewHistoryStorage()
+		rejected := newDialErrorOutbound("real", rejectedErr)
+		selector := &Selector{
+			Adapter:    outbound.NewAdapter("selector", "sel", []string{N.NetworkTCP, N.NetworkUDP}, nil),
+			connection: manager,
+			outbounds:  map[string]adapter.Outbound{"real": rejected},
+		}
+		selector.selected.Store(rejected)
+		healthy := newStubGroupOutbound("other", nil, &recordingGroupPacketConn{})
+		urlTest := newPacketTestURLTest(manager, selector, healthy)
+		urlTest.group.history = history
+		history.StoreURLTestHistory("real", &adapter.URLTestHistory{Time: time.Now(), Delay: 100})
+		history.StoreURLTestHistory("other", &adapter.URLTestHistory{Time: time.Now(), Delay: 20})
+
+		urlTest.NewPacketConnection(context.Background(), &recordingGroupPacketConn{}, metadata, nil)
+
+		require.Same(t, urlTest, manager.packetConnectionThis)
+		require.ErrorIs(t, manager.dialErr, adapter.ErrPacketConnectionRejected)
+		require.Nil(t, manager.packetConn)
+		require.Nil(t, history.LoadURLTestHistory("real"))
+		require.NotNil(t, history.LoadURLTestHistory("other"))
+		require.Same(t, healthy, urlTest.group.selected(N.NetworkUDP))
+	})
 }

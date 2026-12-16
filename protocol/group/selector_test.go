@@ -14,6 +14,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -123,6 +124,7 @@ func TestSelectorInterruptsRoutedConnections(t *testing.T) {
 	require.Same(t, s, manager.packetConnectionThis)
 	require.NoError(t, manager.dialErr)
 	require.NotNil(t, manager.packetConn)
+	require.NotSame(t, secondPacketConn, manager.packetConn, "successful packet connection must be wrapped by the selector interrupt group")
 	require.Equal(t, int32(0), secondPacketConn.closeCount.Load())
 	require.True(t, s.SelectOutbound("a"))
 	require.Equal(t, int32(1), secondPacketConn.closeCount.Load())
