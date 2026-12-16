@@ -169,11 +169,7 @@ func (t *Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callba
 	lastError := t.lastError
 	serverTransports := t.serverTransports
 	t.transportLock.RUnlock()
-	if lastError != nil {
-		callback(nil, E.Cause(lastError, "dhcp: fetch DNS servers"))
-		return
-	}
-	if len(serverTransports) == 0 {
+	if lastError != nil || len(serverTransports) == 0 {
 		go t.exchangeCold(ctx, message, callback)
 		return
 	}
@@ -220,14 +216,19 @@ func (t *Transport) fetch() error {
 	lastError := t.lastError
 	t.transportLock.RUnlock()
 	if lastError != nil {
-		return lastError
-	}
-	if time.Since(updatedAt) < C.DHCPTTL {
+		if time.Since(updatedAt) < C.DHCPTimeout {
+			return lastError
+		}
+	} else if time.Since(updatedAt) < C.DHCPTTL {
 		return nil
 	}
 	t.transportLock.Lock()
 	defer t.transportLock.Unlock()
-	if time.Since(t.updatedAt) < C.DHCPTTL {
+	if t.lastError != nil {
+		if time.Since(t.updatedAt) < C.DHCPTimeout {
+			return t.lastError
+		}
+	} else if time.Since(t.updatedAt) < C.DHCPTTL {
 		return nil
 	}
 	return t.updateServers()
@@ -284,6 +285,9 @@ func (t *Transport) fetchInterface() (*control.Interface, error) {
 func (t *Transport) updateServers() error {
 	iface, err := t.fetchInterface()
 	if err != nil {
+		t.closeServerTransports()
+		t.servers = nil
+		t.search = nil
 		t.lastError = err
 		t.updatedAt = time.Now()
 		return E.Cause(err, "prepare interface")
@@ -294,9 +298,15 @@ func (t *Transport) updateServers() error {
 	cancel()
 	t.updatedAt = time.Now()
 	if err != nil {
+		t.closeServerTransports()
+		t.servers = nil
+		t.search = nil
 		t.lastError = err
 		return err
 	} else if len(t.servers) == 0 {
+		t.closeServerTransports()
+		t.servers = nil
+		t.search = nil
 		t.lastError = E.New("dhcp: empty DNS servers response")
 		return t.lastError
 	} else {
@@ -307,6 +317,11 @@ func (t *Transport) updateServers() error {
 
 func (t *Transport) interfaceUpdated(defaultInterface *control.Interface, flags int) {
 	t.transportLock.Lock()
+	t.updatedAt = time.Time{}
+	t.lastError = nil
+	t.servers = nil
+	t.search = nil
+	t.closeServerTransports()
 	err := t.updateServers()
 	t.transportLock.Unlock()
 	if err != nil {
@@ -401,6 +416,7 @@ func (t *Transport) fetchServersResponse(iface *control.Interface, packetConn ne
 }
 
 func (t *Transport) recreateServers(iface *control.Interface, dhcpPacket *dhcpv4.DHCPv4) error {
+	t.search = nil
 	searchList := dhcpPacket.DomainSearch()
 	if searchList != nil && len(searchList.Labels) > 0 {
 		t.search = common.Filter(common.Map(searchList.Labels, mDNS.Fqdn), func(it string) bool {
