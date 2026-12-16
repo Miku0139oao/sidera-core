@@ -26,7 +26,9 @@ import (
 // A dual-stack IPv6 socket connected to an IPv4 endpoint, as created by Java
 // and .NET runtimes, is listed only in the AF_INET6 inet_diag table with the
 // v4-mapped local address. Process search receives plain IPv4 endpoints, so
-// the resolver must still find the socket.
+// the resolver must still find the socket: the AF_INET exact lookup cannot see
+// it, and resolution goes through the dump fallback that also dumps the
+// AF_INET6 table by local port and matches the unmapped endpoints.
 func TestResolveSocketByNetlinkIPv4Mapped(t *testing.T) {
 	t.Parallel()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")

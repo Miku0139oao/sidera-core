@@ -87,6 +87,11 @@ func (s *linuxSearcher) querySocketDiagFamily(family, protocol uint8, source net
 	return dumpSocketDiag(family, protocol, source, destination)
 }
 
+// resolveSocketByNetlink looks the socket up in its own address family's
+// exact-match table first, then falls back to the port-filtered dump, which
+// retries the AF_INET6 table for plain IPv4 sources. That fallback already
+// finds dual-stack IPv6 sockets carrying v4-mapped addresses (for example from
+// Java or .NET), so no separate mapped-endpoint retry is needed here.
 func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.AddrPort, destination netip.AddrPort) (inode, uid uint32, err error) {
 	source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
 	destination = netip.AddrPortFrom(destination.Addr().Unmap(), destination.Port())
@@ -94,17 +99,5 @@ func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.Addr
 	if err != nil {
 		return 0, 0, err
 	}
-	inode, uid, err = s.querySocketDiagFamily(family, protocol, source, destination)
-	if err == nil || !errors.Is(err, ErrNotFound) || !source.Addr().Is4() {
-		return inode, uid, err
-	}
-	// A dual-stack IPv6 socket connected to an IPv4 endpoint (for example from
-	// Java or .NET) is listed in the AF_INET6 table with the v4-mapped local
-	// address, so retry there with mapped endpoints before giving up.
-	mappedSource := netip.AddrPortFrom(netip.AddrFrom16(source.Addr().As16()), source.Port())
-	var mappedDestination netip.AddrPort
-	if destination.IsValid() && destination.Addr().Is4() {
-		mappedDestination = netip.AddrPortFrom(netip.AddrFrom16(destination.Addr().As16()), destination.Port())
-	}
-	return s.querySocketDiagFamily(syscall.AF_INET6, protocol, mappedSource, mappedDestination)
+	return s.querySocketDiagFamily(family, protocol, source, destination)
 }
