@@ -87,6 +87,51 @@ func TestGunConnSkipsEmptyFrames(t *testing.T) {
 	}
 }
 
+func encodeGunFrames(t *testing.T, payloads ...[]byte) []byte {
+	t.Helper()
+	var wire bytes.Buffer
+	writer := newGunConn(bytes.NewReader(nil), &wire, nil)
+	for _, payload := range payloads {
+		if _, err := writer.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return wire.Bytes()
+}
+
+func TestGunConnSkipsZeroLengthMessages(t *testing.T) {
+	dataFrame := encodeGunFrames(t, []byte("payload"))
+	emptyHunkFrame := encodeGunFrames(t, nil)
+	zeroLengthMessage := []byte{0, 0, 0, 0, 0}
+	for _, testCase := range []struct {
+		name string
+		wire []byte
+	}{
+		{name: "single zero-length message", wire: bytes.Join([][]byte{zeroLengthMessage, dataFrame}, nil)},
+		{name: "consecutive zero-length messages", wire: bytes.Join([][]byte{zeroLengthMessage, zeroLengthMessage, dataFrame}, nil)},
+		{name: "empty Hunk frame and zero-length message", wire: bytes.Join([][]byte{emptyHunkFrame, zeroLengthMessage, dataFrame}, nil)},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			reader := newGunConn(bytes.NewReader(testCase.wire), io.Discard, nil)
+			decoded := make([]byte, len("payload"))
+			if _, err := io.ReadFull(reader, decoded); err != nil {
+				t.Fatal(err)
+			}
+			if string(decoded) != "payload" {
+				t.Fatalf("decoded = %q", decoded)
+			}
+		})
+	}
+}
+
+func TestGunConnTrailingZeroLengthMessage(t *testing.T) {
+	reader := newGunConn(bytes.NewReader([]byte{0, 0, 0, 0, 0}), io.Discard, nil)
+	n, err := reader.Read(make([]byte, 1))
+	if n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("Read = %d, %v; want 0, io.EOF", n, err)
+	}
+}
+
 func TestGunConnRejectsInvalidFrameLength(t *testing.T) {
 	var wire bytes.Buffer
 	wire.Write([]byte{0, 0, 0, 0, 1, 0x0A})

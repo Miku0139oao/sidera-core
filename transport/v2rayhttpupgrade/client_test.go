@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -62,5 +64,45 @@ func TestCoalescedHandshakePayloadPreserved(t *testing.T) {
 	}
 	if err = <-serverDone; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDialContextHandshakeTimeout(t *testing.T) {
+	clientSide, serverSide := net.Pipe()
+	release := make(chan struct{})
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		request, err := http.ReadRequest(bufio.NewReader(serverSide))
+		if err != nil {
+			return
+		}
+		request.Body.Close()
+		<-release
+	}()
+
+	client := &Client{
+		dialer:     &upgradeTestDialer{conn: clientSide},
+		requestURL: url.URL{Scheme: "http", Host: "example.test", Path: "/tunnel"},
+		headers:    make(http.Header),
+		host:       "example.test",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	conn, err := client.DialContext(ctx)
+	elapsed := time.Since(start)
+	close(release)
+	_ = serverSide.Close()
+	<-serverDone
+	if conn != nil {
+		_ = conn.Close()
+		t.Fatal("DialContext returned a connection after the handshake timed out")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("DialContext error = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("handshake timeout took %v, want well under %v", elapsed, 5*time.Second)
 	}
 }
