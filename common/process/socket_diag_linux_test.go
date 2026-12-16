@@ -3,33 +3,16 @@
 package process
 
 import (
-	"context"
 	"net"
 	"net/netip"
 	"os"
 	"syscall"
 	"testing"
 
-	"github.com/Miku0139oao/sidera-core/log"
 	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 
 	"github.com/stretchr/testify/require"
 )
-
-func socketInode(t *testing.T, conn syscall.Conn) uint32 {
-	t.Helper()
-	rawConn, err := conn.SyscallConn()
-	require.NoError(t, err)
-	var inode uint32
-	err = rawConn.Control(func(fd uintptr) {
-		var stat syscall.Stat_t
-		require.NoError(t, syscall.Fstat(int(fd), &stat))
-		inode = uint32(stat.Ino)
-	})
-	require.NoError(t, err)
-	return inode
-}
 
 func TestDumpSocketDiagTCP(t *testing.T) {
 	t.Parallel()
@@ -79,33 +62,4 @@ func TestDumpSocketDiagUDP(t *testing.T) {
 	inode, _, err := dumpSocketDiag(syscall.AF_INET, syscall.IPPROTO_UDP, netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 4}), M.AddrPortFromNet(wildcard.LocalAddr()).Port()), netip.AddrPort{})
 	require.NoError(t, err)
 	require.Equal(t, socketInode(t, wildcard), inode)
-}
-
-func TestLinuxSearcherFindProcessInfo(t *testing.T) {
-	t.Parallel()
-	searcher, err := NewSearcher(Config{Logger: log.NewNOPFactory().NewLogger("test")})
-	require.NoError(t, err)
-	defer searcher.Close()
-	executable, err := os.Executable()
-	require.NoError(t, err)
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer listener.Close()
-	tcpConn, err := net.Dial("tcp", listener.Addr().String())
-	require.NoError(t, err)
-	defer tcpConn.Close()
-	info, err := searcher.FindProcessInfo(context.Background(), N.NetworkTCP, M.AddrPortFromNet(tcpConn.LocalAddr()), M.AddrPortFromNet(listener.Addr()))
-	require.NoError(t, err)
-	require.Equal(t, []string{executable}, info.ProcessPaths)
-	require.Equal(t, executable, info.ProcessPath)
-	require.Equal(t, int32(os.Getuid()), info.UserId)
-
-	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{})
-	require.NoError(t, err)
-	defer udpConn.Close()
-	info, err = searcher.FindProcessInfo(context.Background(), N.NetworkUDP, netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), M.AddrPortFromNet(udpConn.LocalAddr()).Port()), netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 53))
-	require.NoError(t, err)
-	require.Equal(t, []string{executable}, info.ProcessPaths)
-	require.Equal(t, executable, info.ProcessPath)
 }

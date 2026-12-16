@@ -57,22 +57,24 @@ func requireUTLSSupportsMLKEM(t *testing.T, uConn *utls.UConn) {
 }
 
 func TestRandomUTLSFingerprintSendsMLKEM(t *testing.T) {
-	modernFingerprints := []utls.ClientHelloID{
-		utls.HelloChrome_Auto,
-		utls.HelloChrome_131,
-	}
-	for _, id := range modernFingerprints {
+	for _, id := range modernUTLSFingerprints {
 		requireUTLSSupportsMLKEM(t, buildUTLSTestHandshakeState(t, id))
 	}
-	require.Contains(t, modernFingerprints, randomFingerprint)
+	require.Contains(t, modernUTLSFingerprints, randomFingerprint)
 	randomID, err := uTLSClientHelloID("random")
 	require.NoError(t, err)
 	require.Equal(t, randomFingerprint, randomID)
 }
 
 func TestRandomizedUTLSFingerprintAlwaysSendsMLKEM(t *testing.T) {
-	for i := 0; i < 32; i++ {
-		uConn := buildUTLSTestHandshakeState(t, randomizedFingerprint)
+	for range 32 {
+		// Each iteration must build a distinct randomized spec, so draw a
+		// fresh seed instead of reusing the package-level one.
+		id := randomizedFingerprint
+		seed, err := utls.NewPRNGSeed()
+		require.NoError(t, err)
+		id.Seed = seed
+		uConn := buildUTLSTestHandshakeState(t, id)
 		require.NotNil(t, uConn.HandshakeState.State13.KeyShareKeys.MlkemEcdhe)
 		require.NotNil(t, uConn.HandshakeState.State13.KeyShareKeys.Ecdhe)
 		requireUTLSSupportsMLKEM(t, uConn)

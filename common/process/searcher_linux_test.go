@@ -17,6 +17,7 @@ import (
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/log"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
 	"github.com/stretchr/testify/require"
@@ -25,7 +26,9 @@ import (
 // A dual-stack IPv6 socket connected to an IPv4 endpoint, as created by Java
 // and .NET runtimes, is listed only in the AF_INET6 inet_diag table with the
 // v4-mapped local address. Process search receives plain IPv4 endpoints, so
-// the resolver must still find the socket.
+// the resolver must still find the socket: the AF_INET exact lookup cannot see
+// it, and resolution goes through the dump fallback that also dumps the
+// AF_INET6 table by local port and matches the unmapped endpoints.
 func TestResolveSocketByNetlinkIPv4Mapped(t *testing.T) {
 	t.Parallel()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -71,6 +74,35 @@ func TestResolveSocketByNetlinkIPv4Mapped(t *testing.T) {
 			require.Equal(t, socketInode(t, conn.(syscall.Conn)), inode)
 		})
 	}
+}
+
+func TestLinuxSearcherFindProcessInfo(t *testing.T) {
+	t.Parallel()
+	searcher, err := NewSearcher(Config{Logger: log.NewNOPFactory().NewLogger("test")})
+	require.NoError(t, err)
+	defer searcher.Close()
+	executable, err := os.Executable()
+	require.NoError(t, err)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	tcpConn, err := net.Dial("tcp", listener.Addr().String())
+	require.NoError(t, err)
+	defer tcpConn.Close()
+	info, err := searcher.FindProcessInfo(context.Background(), N.NetworkTCP, M.AddrPortFromNet(tcpConn.LocalAddr()), M.AddrPortFromNet(listener.Addr()))
+	require.NoError(t, err)
+	require.Equal(t, []string{executable}, info.ProcessPaths)
+	require.Equal(t, executable, info.ProcessPath)
+	require.Equal(t, int32(os.Getuid()), info.UserId)
+
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	require.NoError(t, err)
+	defer udpConn.Close()
+	info, err = searcher.FindProcessInfo(context.Background(), N.NetworkUDP, netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), M.AddrPortFromNet(udpConn.LocalAddr()).Port()), netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 53))
+	require.NoError(t, err)
+	require.Equal(t, []string{executable}, info.ProcessPaths)
+	require.Equal(t, executable, info.ProcessPath)
 }
 
 func TestLinuxSearcherReportsEveryProcessSharingSocket(t *testing.T) {
