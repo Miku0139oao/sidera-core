@@ -2,7 +2,9 @@ package vless
 
 import (
 	"context"
+	"math/rand/v2"
 	"net"
+	"time"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/adapter/outbound"
@@ -17,23 +19,30 @@ import (
 	"github.com/sagernet/sing-vmess/packetaddr"
 	"github.com/sagernet/sing-vmess/vless"
 	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/canceler"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
 )
 
 func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.VLESSOutboundOptions](registry, C.TypeVLESS, NewOutbound)
 }
 
-var _ adapter.OutboundWithMultiplex = (*Outbound)(nil)
+var (
+	_ adapter.OutboundWithMultiplex   = (*Outbound)(nil)
+	_ adapter.PacketConnectionHandler = (*Outbound)(nil)
+)
 
 type Outbound struct {
 	outbound.Adapter
 	logger                 logger.ContextLogger
 	dialer                 N.Dialer
+	connection             adapter.ConnectionManager
 	client                 *vless.Client
 	encryption             *xrayencryption.ClientInstance
 	serverAddr             M.Socksaddr
@@ -56,6 +65,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		Adapter:    outbound.NewAdapterWithDialerOptions(C.TypeVLESS, tag, options.Network.Build(), options.DialerOptions),
 		logger:     logger,
 		dialer:     outboundDialer,
+		connection: service.FromContext[adapter.ConnectionManager](ctx),
 		serverAddr: options.ServerOptions.Build(),
 	}
 	if options.TLS != nil {
@@ -143,6 +153,36 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	} else {
 		h.logger.InfoContext(ctx, "outbound multiplex packet connection to ", destination)
 		return h.multiplexDialer.ListenPacket(ctx, destination)
+	}
+}
+
+func (h *Outbound) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	if h.xrayVisionRejectUDP443 && metadata.Destination.Port == 443 {
+		dropPacketConn(ctx, conn)
+		N.CloseOnHandshakeFailure(conn, onClose, E.New("Xray Vision rejects UDP/443"))
+		return
+	}
+	h.connection.NewPacketConnection(ctx, h, conn, metadata, onClose)
+}
+
+// dropPacketConn drains the inbound packet connection until it stays idle for
+// 30-60 seconds, mirroring Xray's DropUDP, so the rejection error is reported
+// only after the peer stops sending data instead of tearing down shared
+// inbound packet connections immediately.
+func dropPacketConn(ctx context.Context, conn N.PacketConn) {
+	timeout := time.Duration(30+rand.IntN(60)) * time.Second
+	dropCtx, dropConn := canceler.NewPacketConn(ctx, conn, timeout)
+	stop := context.AfterFunc(dropCtx, func() {
+		conn.SetReadDeadline(time.Now())
+	})
+	defer stop()
+	for {
+		buffer := buf.NewPacket()
+		_, err := dropConn.ReadPacket(buffer)
+		buffer.Release()
+		if err != nil {
+			break
+		}
 	}
 }
 

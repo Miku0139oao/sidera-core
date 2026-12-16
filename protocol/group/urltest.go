@@ -197,7 +197,16 @@ func (s *URLTest) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 
 func (s *URLTest) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = interrupt.ContextWithIsExternalConnection(ctx)
-	s.connection.NewPacketConnection(ctx, s, conn, metadata, onClose)
+	s.group.Touch()
+	outbound := s.group.selected(N.NetworkUDP)
+	if outbound == nil {
+		outbound, _ = s.group.Select(N.NetworkUDP)
+	}
+	if outboundHandler, isHandler := outbound.(adapter.PacketConnectionHandler); isHandler {
+		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)
+	} else {
+		s.connection.NewPacketConnection(ctx, s, conn, metadata, onClose)
+	}
 }
 
 type URLTestGroup struct {
