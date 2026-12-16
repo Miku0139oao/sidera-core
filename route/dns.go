@@ -28,11 +28,11 @@ func (r *Router) hijackDNSStream(ctx context.Context, conn net.Conn, metadata ad
 		conn.SetReadDeadline(time.Now().Add(C.DNSTimeout))
 		err = dnsOutbound.HandleStreamDNSRequest(ctx, r.dns, conn, metadata)
 		if err != nil {
-			if !E.IsClosedOrCanceled(err) {
-				return err
-			} else {
+			if E.IsClosedOrCanceled(err) {
+				conn.Close()
 				return nil
 			}
+			return err
 		}
 	}
 }
