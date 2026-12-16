@@ -57,14 +57,10 @@ func requireUTLSSupportsMLKEM(t *testing.T, uConn *utls.UConn) {
 }
 
 func TestRandomUTLSFingerprintSendsMLKEM(t *testing.T) {
-	modernFingerprints := []utls.ClientHelloID{
-		utls.HelloChrome_Auto,
-		utls.HelloChrome_131,
-	}
-	for _, id := range modernFingerprints {
+	for _, id := range modernUTLSFingerprints {
 		requireUTLSSupportsMLKEM(t, buildUTLSTestHandshakeState(t, id))
 	}
-	require.Contains(t, modernFingerprints, randomFingerprint)
+	require.Contains(t, modernUTLSFingerprints, randomFingerprint)
 	randomID, err := uTLSClientHelloID("random")
 	require.NoError(t, err)
 	require.Equal(t, randomFingerprint, randomID)
