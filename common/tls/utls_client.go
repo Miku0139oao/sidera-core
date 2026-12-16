@@ -366,12 +366,16 @@ var (
 )
 
 func init() {
+	// Every fingerprint in this pool (the source of the "random" fingerprint)
+	// must send an X25519MLKEM768 key share ahead of X25519, otherwise Xray
+	// REALITY servers >= v26.9.9 reject the ClientHello. In metacubex/utls
+	// v1.8.7 HelloFirefox_Auto (Firefox_120), HelloSafari_Auto (Safari_16_0),
+	// HelloEdge_Auto (Edge_85) and HelloIOS_Auto (iOS_14) lack
+	// X25519MLKEM768; Firefox and Safari may be restored only after bumping
+	// utls to >= v1.9.0-alpha.1 (Firefox_148 / Safari_26_3).
 	modernFingerprints := []utls.ClientHelloID{
-		utls.HelloChrome_Auto,
-		utls.HelloFirefox_Auto,
-		utls.HelloEdge_Auto,
-		utls.HelloSafari_Auto,
-		utls.HelloIOS_Auto,
+		utls.HelloChrome_Auto, // HelloChrome_133 in metacubex/utls v1.8.7
+		utls.HelloChrome_131,
 	}
 	randomFingerprint = modernFingerprints[rand.Intn(len(modernFingerprints))]
 
