@@ -1,6 +1,7 @@
 package mux
 
 import (
+	"cmp"
 	"context"
 	"net"
 
@@ -34,13 +35,21 @@ func NewClientWithOptions(dialer N.Dialer, logger logger.Logger, options option.
 			return nil, E.New("brutal: invalid download speed")
 		}
 	}
+	// sing-mux only applies min_streams when max_connections is set. Map it
+	// onto max_streams in that case so it still controls session reuse.
+	// Remove this workaround once sing-mux handles min_streams without
+	// max_connections on its own.
+	muxMaxStreams := options.MaxStreams
+	if options.MaxConnections <= 0 {
+		muxMaxStreams = cmp.Or(options.MaxStreams, options.MinStreams, 8)
+	}
 	return mux.NewClient(mux.Options{
 		Dialer:         &clientDialer{dialer},
 		Logger:         logger,
 		Protocol:       options.Protocol,
 		MaxConnections: options.MaxConnections,
 		MinStreams:     options.MinStreams,
-		MaxStreams:     options.MaxStreams,
+		MaxStreams:     muxMaxStreams,
 		Padding:        options.Padding,
 		Brutal:         brutalOptions,
 	})
