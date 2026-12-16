@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/common/tls"
@@ -14,7 +13,6 @@ import (
 	"github.com/Miku0139oao/sidera-core/option"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
-	"github.com/sagernet/sing/common/bufio/deadline"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -23,6 +21,10 @@ import (
 )
 
 var _ adapter.V2RayClientTransport = (*Client)(nil)
+
+// handshakeTimeout bounds the websocket upgrade handshake after the TCP
+// connection is established. It is a variable so tests can shorten it.
+var handshakeTimeout = C.TCPTimeout
 
 type Client struct {
 	dialer              N.Dialer
@@ -78,43 +80,32 @@ func (c *Client) dialContext(ctx context.Context, requestURL *url.URL, headers h
 	if err != nil {
 		return nil, err
 	}
+	timeoutCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
 	rawConn := conn
 	cancellationDone := make(chan struct{})
-	stopCancellation := context.AfterFunc(ctx, func() {
+	stopCancellation := context.AfterFunc(timeoutCtx, func() {
 		rawConn.Close()
 		close(cancellationDone)
 	})
 	defer func() {
 		if !stopCancellation() {
 			<-cancellationDone
-			if resultErr == nil {
+			if result != nil {
 				result.Close()
 				result = nil
-				resultErr = context.Cause(ctx)
 			}
+			resultErr = context.Cause(timeoutCtx)
 		}
 	}()
 
-	var deadlineConn net.Conn
-	if deadline.NeedAdditionalReadDeadline(conn) {
-		deadlineConn = deadline.NewConn(conn)
-	} else {
-		deadlineConn = conn
-	}
-	if err = deadlineConn.SetDeadline(time.Now().Add(C.TCPTimeout)); err != nil {
-		conn.Close()
-		return nil, err
-	}
 	dialHeaders := headers.Clone()
 	var protocols []string
 	if protocolHeader := dialHeaders.Get("Sec-WebSocket-Protocol"); protocolHeader != "" {
 		protocols = []string{protocolHeader}
 		dialHeaders.Del("Sec-WebSocket-Protocol")
 	}
-	reader, _, err := ws.Dialer{Header: ws.HandshakeHeaderHTTP(dialHeaders), Protocols: protocols}.Upgrade(deadlineConn, requestURL)
-	if clearErr := deadlineConn.SetDeadline(time.Time{}); err == nil && clearErr != nil {
-		err = clearErr
-	}
+	reader, _, err := ws.Dialer{Header: ws.HandshakeHeaderHTTP(dialHeaders), Protocols: protocols}.Upgrade(conn, requestURL)
 	if err != nil {
 		conn.Close()
 		return nil, err

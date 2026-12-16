@@ -142,3 +142,13 @@ func TestRunWithIPLiteralServer(t *testing.T) {
 		require.True(t, result.NATTypeSupported)
 	})
 }
+
+func TestResolveServerSocksaddrPreservesIPv6Zone(t *testing.T) {
+	t.Parallel()
+	resolved, err := resolveServerSocksaddr(M.ParseSocksaddr("[fe80::1%eth0]:3478"))
+	require.NoError(t, err)
+	require.Equal(t, "fe80::1%eth0", resolved.AddrString())
+	require.Equal(t, uint16(3478), resolved.Port)
+	require.Equal(t, "eth0", resolved.UDPAddr().Zone)
+	require.Equal(t, "[fe80::1%eth0]:3478", resolved.String())
+}

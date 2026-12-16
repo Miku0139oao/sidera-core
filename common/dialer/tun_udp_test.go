@@ -20,6 +20,25 @@ func tunUDPContext(sourcePort uint16) context.Context {
 	})
 }
 
+// nextPort returns the port after port, wrapping from 65535 to 1 instead of
+// the invalid port 0.
+func nextPort(port uint16) uint16 {
+	next := port + 1
+	if next == 0 {
+		next = 1
+	}
+	return next
+}
+
+func TestNextPortWrapsToValidPort(t *testing.T) {
+	if got := nextPort(65535); got != 1 {
+		t.Fatalf("nextPort(65535) = %d, want 1", got)
+	}
+	if got := nextPort(5000); got != 5001 {
+		t.Fatalf("nextPort(5000) = %d, want 5001", got)
+	}
+}
+
 func TestAvoidDarwinTunUDPPortRebindsWildcardSocket(t *testing.T) {
 	var listenConfig net.ListenConfig
 	testCases := []struct {
@@ -98,7 +117,7 @@ func TestAvoidDarwinTunUDPPortSkipsRebind(t *testing.T) {
 		},
 		{
 			name: "different source port",
-			ctx:  tunUDPContext(firstPort + 1),
+			ctx:  tunUDPContext(nextPort(firstPort)),
 		},
 	}
 	for _, testCase := range testCases {

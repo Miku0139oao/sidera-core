@@ -393,6 +393,18 @@ func roundTrip(conn net.PacketConn, destination M.Socksaddr, txID TransactionID,
 	}
 }
 
+// resolveServerSocksaddr resolves a non-dialer STUN server address. The
+// resolved address is re-parsed from its string form because
+// M.SocksaddrFromNet drops net.UDPAddr.Zone, which breaks link-local IPv6
+// servers.
+func resolveServerSocksaddr(serverSocksaddr M.Socksaddr) (M.Socksaddr, error) {
+	serverUDPAddr, resolveErr := net.ResolveUDPAddr("udp", serverSocksaddr.String())
+	if resolveErr != nil {
+		return M.Socksaddr{}, E.Cause(resolveErr, "resolve STUN server")
+	}
+	return M.ParseSocksaddr(serverUDPAddr.String()).Unwrap(), nil
+}
+
 func Run(options Options) (*Result, error) {
 	ctx := options.Context
 	if ctx == nil {
@@ -424,11 +436,10 @@ func Run(options Options) (*Result, error) {
 			return nil, E.Cause(err, "create UDP socket")
 		}
 	} else {
-		serverUDPAddr, resolveErr := net.ResolveUDPAddr("udp", serverSocksaddr.String())
-		if resolveErr != nil {
-			return nil, E.Cause(resolveErr, "resolve STUN server")
+		serverSocksaddr, err = resolveServerSocksaddr(serverSocksaddr)
+		if err != nil {
+			return nil, err
 		}
-		serverSocksaddr = M.SocksaddrFromNet(serverUDPAddr).Unwrap()
 		packetConn, err = net.ListenPacket("udp", "")
 		if err != nil {
 			return nil, E.Cause(err, "create UDP socket")
