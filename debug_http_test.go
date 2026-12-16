@@ -1,7 +1,10 @@
 package box
 
 import (
+	"errors"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 
@@ -25,6 +28,20 @@ func (l *debugHTTPTestLogger) Error(args ...any) {
 func (l *debugHTTPTestLogger) Fatal(args ...any) {}
 func (l *debugHTTPTestLogger) Panic(args ...any) {}
 
+func (l *debugHTTPTestLogger) capturedErrors() []any {
+	l.access.Lock()
+	defer l.access.Unlock()
+	return append([]any(nil), l.errors...)
+}
+
+var errDebugHTTPAccept = errors.New("debug listener accept failed")
+
+type failingDebugHTTPListener struct{}
+
+func (failingDebugHTTPListener) Accept() (net.Conn, error) { return nil, errDebugHTTPAccept }
+func (failingDebugHTTPListener) Close() error              { return nil }
+func (failingDebugHTTPListener) Addr() net.Addr            { return &net.TCPAddr{} }
+
 func TestStartDebugHTTPServerUsesProvidedLogger(t *testing.T) {
 	logger := &debugHTTPTestLogger{}
 	server, err := startDebugHTTPServer(logger, option.DebugOptions{Listen: "127.0.0.1:0"})
@@ -46,4 +63,20 @@ func TestStartDebugHTTPServerUsesProvidedLogger(t *testing.T) {
 	if disabled != nil {
 		t.Fatal("disabled debug HTTP server should be nil")
 	}
+}
+
+func TestServeDebugHTTPLogsNonClosedError(t *testing.T) {
+	logger := &debugHTTPTestLogger{}
+	serveDebugHTTP(&http.Server{}, failingDebugHTTPListener{}, logger)
+	captured := logger.capturedErrors()
+	if len(captured) == 0 {
+		t.Fatal("debug HTTP serve error was not logged")
+	}
+	for _, arg := range captured {
+		loggedErr, isError := arg.(error)
+		if isError && errors.Is(loggedErr, errDebugHTTPAccept) && strings.Contains(loggedErr.Error(), "serve debug HTTP server") {
+			return
+		}
+	}
+	t.Fatalf("logger did not capture the debug HTTP serve error: %v", captured)
 }
