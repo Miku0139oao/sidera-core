@@ -71,12 +71,12 @@ func TestMultiplexerSerializesConcurrentWrites(t *testing.T) {
 		cancels = append(cancels, cancel)
 		callbacks.Add(1)
 		go func() {
-			defer callbacks.Done()
 			start.Wait()
 			multiplexer.ExchangeAsync(ctx, message, func(response *mDNS.Msg, err error) {
 				if err != nil || response == nil {
 					failures.Add(1)
 				}
+				callbacks.Done()
 			})
 		}()
 	}
