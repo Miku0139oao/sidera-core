@@ -8,11 +8,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/common/settings"
 	"github.com/Miku0139oao/sidera-core/option"
 	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -175,6 +177,15 @@ func currentGoroutineID() uint64 {
 		id = id*10 + uint64(value-'0')
 	}
 	return id
+}
+
+func (l *Listener) bindInterfaceFunc() control.Func {
+	if l.listenOptions.NetNs != "" {
+		return func(network, address string, conn syscall.RawConn) error {
+			return control.BindToInterface0(nil, conn, network, address, l.listenOptions.BindInterface, -1, true)
+		}
+	}
+	return control.BindToInterface(service.FromContext[adapter.NetworkManager](l.ctx).InterfaceFinder(), l.listenOptions.BindInterface, -1)
 }
 
 func (l *Listener) TCPListener() net.Listener {
