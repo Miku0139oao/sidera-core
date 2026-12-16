@@ -90,7 +90,7 @@ func (i *Service) Start(stage adapter.StartStage) error {
 				return E.New("multiple resolved service are not supported")
 			}
 		}
-		systemBus, err := dbus.SystemBus()
+		systemBus, err := dbus.ConnectSystemBus()
 		if err != nil {
 			return err
 		}
