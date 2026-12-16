@@ -121,11 +121,7 @@ func (d *endpointTestDevice) recordedCalls() []string {
 func newPauseDispatchWaitGroup(endpoint *Endpoint) *sync.WaitGroup {
 	var dispatched sync.WaitGroup
 	endpoint.pauseUpdateDispatcher = func(update func()) {
-		dispatched.Add(1)
-		go func() {
-			defer dispatched.Done()
-			update()
-		}()
+		dispatched.Go(update)
 	}
 	return &dispatched
 }
@@ -217,10 +213,14 @@ func TestEndpointPauseCallbackDispatchesAsynchronously(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("dispatched pause update did not run after the state lock was released")
 	}
-	// The update holds stateAccess while touching the device; joining it
-	// ensures the dispatched goroutine has finished before the test returns.
+	// The update holds stateAccess while touching the device; taking the lock
+	// joins the dispatched goroutine and confirms it has finished its call.
 	endpoint.stateAccess.Lock()
+	calls := testDevice.recordedCalls()
 	endpoint.stateAccess.Unlock()
+	if !slices.Equal(calls, []string{"down"}) {
+		t.Fatalf("expected one down call, got %v", calls)
+	}
 }
 
 func TestEndpointPauseCallbackDispatchesToExpectedUpdate(t *testing.T) {
@@ -260,9 +260,13 @@ func TestEndpointPauseCallbackDispatchesToExpectedUpdate(t *testing.T) {
 				t.Fatal("dispatched pause update did not touch the device")
 			}
 			// The update helper holds stateAccess while touching the device;
-			// joining it ensures the helper has finished before the subtest ends.
+			// taking the lock joins the dispatched helper.
 			endpoint.stateAccess.Lock()
+			calls := testDevice.recordedCalls()
 			endpoint.stateAccess.Unlock()
+			if !slices.Equal(calls, []string{test.expected}) {
+				t.Fatalf("expected calls [%s], got %v", test.expected, calls)
+			}
 		})
 	}
 }
