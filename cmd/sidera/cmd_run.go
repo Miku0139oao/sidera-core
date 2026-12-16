@@ -22,6 +22,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badjson"
+	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 
 	"github.com/spf13/cobra"
@@ -236,7 +237,7 @@ func create(parentContext context.Context, options option.Options, runtimePath s
 	if err := parentContext.Err(); err != nil {
 		return nil, nil, err
 	}
-	ctx, cancel := context.WithCancel(parentContext)
+	ctx, cancel := context.WithCancel(service.ExtendContext(parentContext))
 	var beforeRuntimeCommit func() (func() error, error)
 	if persistRuntime && runtimePath != "" {
 		beforeRuntimeCommit = func() (func() error, error) {

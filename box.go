@@ -601,7 +601,7 @@ func (s *Box) preStart() error {
 		return E.Cause(err, "start logger")
 	}
 	applyDebugOptions(s.debugOptions)
-	s.debugHTTPServer, err = startDebugHTTPServer(s.debugOptions)
+	s.debugHTTPServer, err = startDebugHTTPServer(s.logger, s.debugOptions)
 	if err != nil {
 		return err
 	}
