@@ -136,6 +136,31 @@ func TestTLSClientHelloNoSNI(t *testing.T) {
 	require.Empty(t, metadata.Domain)
 }
 
+func TestTLSClientHelloKeepsReverseMappedDomain(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		server   string
+		expected string
+	}{
+		{name: "no-sni", server: "", expected: "kept.example"},
+		{name: "ipv4-literal", server: "192.0.2.10", expected: "kept.example"},
+		{name: "ipv6-literal", server: "2001:db8::10", expected: "kept.example"},
+		{name: "hostname", server: "override.example", expected: "override.example"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hello := tlsClientHelloRecord(tc.server, []uint16{tls.VersionTLS13})
+			metadata := adapter.InboundContext{Domain: "kept.example"}
+			err := sniff.TLSClientHello(context.Background(), &metadata, bytes.NewReader(hello))
+			require.NoError(t, err)
+			require.Equal(t, C.ProtocolTLS, metadata.Protocol)
+			require.Equal(t, tc.expected, metadata.Domain)
+		})
+	}
+}
+
 func TestTLSClientHelloSupportedVersions(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
