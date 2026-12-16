@@ -28,7 +28,18 @@ func initializeHTTP3Client(instance *box.Box) error {
 				if dErr != nil {
 					return nil, dErr
 				}
-				return quic.DialEarly(ctx, bufio.NewUnbindPacketConn(udpConn), udpConn.RemoteAddr(), tlsCfg, cfg)
+				quicConn, dErr := quic.DialEarly(ctx, bufio.NewUnbindPacketConn(udpConn), udpConn.RemoteAddr(), tlsCfg, cfg)
+				if dErr != nil {
+					udpConn.Close()
+					return nil, dErr
+				}
+				// quic-go does not take ownership of the packet conn passed to
+				// DialEarly: when the connection ends it only stops reading.
+				go func() {
+					<-quicConn.Context().Done()
+					udpConn.Close()
+				}()
+				return quicConn, nil
 			},
 		},
 	}

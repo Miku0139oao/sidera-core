@@ -47,6 +47,12 @@ func NewHTTP3MeasurementClientFactory(dialer N.Dialer) (MeasurementClientFactory
 					udpConn.Close()
 					return nil, dialErr
 				}
+				// quic-go does not take ownership of the packet conn passed to
+				// DialEarly: when the connection ends it only stops reading.
+				go func() {
+					<-quicConn.Context().Done()
+					udpConn.Close()
+				}()
 				return quicConn, nil
 			},
 		}

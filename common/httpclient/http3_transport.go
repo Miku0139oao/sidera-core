@@ -92,6 +92,12 @@ func newHTTP3RoundTripper(
 				conn.Close()
 				return nil, err
 			}
+			// quic-go does not take ownership of the packet conn passed to
+			// DialEarly: when the connection ends it only stops reading.
+			go func() {
+				<-quicConn.Context().Done()
+				conn.Close()
+			}()
 			return quicConn, nil
 		},
 	}
