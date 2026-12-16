@@ -61,7 +61,9 @@ func writeStreamResponse(conn net.Conn, writeAccess *sync.Mutex, response *mDNS.
 	responseBuffer := buf.NewSize(3 + responseLength)
 	defer responseBuffer.Release()
 	responseBuffer.Resize(2, 0)
-	n, err := response.PackBuffer(responseBuffer.FreeBytes())
+	compressedResponse := response.Copy()
+	compressedResponse.Compress = true
+	n, err := compressedResponse.PackBuffer(responseBuffer.FreeBytes())
 	if err != nil {
 		return
 	}
