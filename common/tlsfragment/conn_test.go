@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -44,7 +45,8 @@ func TestTLSFragmentFallsBackWhenNoSafeSplitExists(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, len(payload), n)
 			require.Equal(t, payload, underlying.joinedWrites())
-			require.True(t, conn.WriterReplaceable())
+			// Only a payload without an indexable ClientHello finishes the handshake.
+			require.Equal(t, serverName == "", conn.WriterReplaceable())
 		})
 	}
 }
@@ -58,7 +60,7 @@ func TestTLSFragmentRetriesShortWrites(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, len(payload), n)
 	require.Greater(t, underlying.writeCalls, 2)
-	require.True(t, conn.WriterReplaceable())
+	require.False(t, conn.WriterReplaceable())
 }
 
 func TestTLSFragmentRejectsZeroProgress(t *testing.T) {
@@ -97,7 +99,7 @@ func TestTLSFragmentCallerByteAccounting(t *testing.T) {
 			n, err := conn.Write(payload)
 			require.ErrorIs(t, err, sentinel)
 			require.Equal(t, serverName.Index+test.wantAdditionalBytes, n)
-			require.True(t, conn.WriterReplaceable())
+			require.False(t, conn.WriterReplaceable())
 		})
 	}
 }
@@ -185,6 +187,168 @@ func TestTLS2Fragment(t *testing.T) {
 		ServerName: "www.cloudflare.com",
 	})
 	require.NoError(t, tlsConn.Handshake())
+}
+
+func TestTLSFragmentAfterHelloRetryRequest(t *testing.T) {
+	firstHello := makeFragmentClientHello("first.example.com")
+	secondHello := makeFragmentClientHello("second.example.com")
+	applicationData := []byte{23, 0x03, 0x03, 0x00, 0x02, 'h', 'i'}
+	for _, splitPacket := range []bool{false, true} {
+		for _, splitRecord := range []bool{false, true} {
+			t.Run(fmt.Sprintf("packet=%t,record=%t", splitPacket, splitRecord), func(t *testing.T) {
+				underlying := &scriptedConn{}
+				conn := tf.NewConn(underlying, context.Background(), splitPacket, splitRecord, time.Nanosecond)
+
+				n, err := conn.Write(firstHello)
+				require.NoError(t, err)
+				require.Equal(t, len(firstHello), n)
+				require.False(t, conn.WriterReplaceable())
+				requireFragmentWire(t, underlying.joinedWrites(), firstHello, 0, splitRecord)
+				if splitPacket {
+					require.Greater(t, underlying.writeCalls, 1)
+				} else {
+					require.Equal(t, 1, underlying.writeCalls)
+				}
+
+				underlying.writes = nil
+				underlying.writeCalls = 0
+				n, err = conn.Write(secondHello)
+				require.NoError(t, err)
+				require.Equal(t, len(secondHello), n)
+				require.True(t, conn.WriterReplaceable())
+				requireFragmentWire(t, underlying.joinedWrites(), secondHello, 0, splitRecord)
+				if splitPacket {
+					require.Greater(t, underlying.writeCalls, 1)
+				} else {
+					require.Equal(t, 1, underlying.writeCalls)
+				}
+
+				underlying.writes = nil
+				underlying.writeCalls = 0
+				n, err = conn.Write(applicationData)
+				require.NoError(t, err)
+				require.Equal(t, len(applicationData), n)
+				require.True(t, conn.WriterReplaceable())
+				require.Equal(t, 1, underlying.writeCalls)
+				require.Equal(t, applicationData, underlying.writes[0])
+
+				underlying.writes = nil
+				underlying.writeCalls = 0
+				n, err = conn.Write(secondHello)
+				require.NoError(t, err)
+				require.Equal(t, len(secondHello), n)
+				require.Equal(t, 1, underlying.writeCalls)
+				require.Equal(t, secondHello, underlying.writes[0])
+			})
+		}
+	}
+}
+
+func TestTLSFragmentDummyChangeCipherSpecBeforeSecondClientHello(t *testing.T) {
+	firstHello := makeFragmentClientHello("first.example.com")
+	secondHello := makeFragmentClientHello("second.example.com")
+	dummyCCS := []byte{20, 0x03, 0x03, 0x00, 0x01, 0x01}
+	for _, splitPacket := range []bool{false, true} {
+		for _, splitRecord := range []bool{false, true} {
+			t.Run(fmt.Sprintf("packet=%t,record=%t", splitPacket, splitRecord), func(t *testing.T) {
+				underlying := &scriptedConn{}
+				conn := tf.NewConn(underlying, context.Background(), splitPacket, splitRecord, time.Nanosecond)
+				_, err := conn.Write(firstHello)
+				require.NoError(t, err)
+				require.False(t, conn.WriterReplaceable())
+
+				underlying.writes = nil
+				underlying.writeCalls = 0
+				n, err := conn.Write(dummyCCS)
+				require.NoError(t, err)
+				require.Equal(t, len(dummyCCS), n)
+				require.Equal(t, 1, underlying.writeCalls)
+				require.Equal(t, dummyCCS, underlying.writes[0])
+				require.False(t, conn.WriterReplaceable())
+
+				underlying.writes = nil
+				underlying.writeCalls = 0
+				n, err = conn.Write(secondHello)
+				require.NoError(t, err)
+				require.Equal(t, len(secondHello), n)
+				// The write following the first ClientHello marks the handshake
+				// as finished; the second ClientHello itself is still fragmented.
+				require.True(t, conn.WriterReplaceable())
+				requireFragmentWire(t, underlying.joinedWrites(), secondHello, 0, splitRecord)
+				if splitPacket {
+					require.Greater(t, underlying.writeCalls, 1)
+				} else {
+					require.Equal(t, 1, underlying.writeCalls)
+				}
+			})
+		}
+	}
+}
+
+func TestTLSFragmentDummyChangeCipherSpecPrefixedSecondClientHello(t *testing.T) {
+	firstHello := makeFragmentClientHello("first.example.com")
+	secondHello := makeFragmentClientHello("second.example.com")
+	dummyCCS := []byte{20, 0x03, 0x03, 0x00, 0x01, 0x01}
+	combined := append(append([]byte(nil), dummyCCS...), secondHello...)
+	for _, splitPacket := range []bool{false, true} {
+		for _, splitRecord := range []bool{false, true} {
+			for _, writeLimit := range []int{0, 2} {
+				if !splitPacket && !splitRecord && writeLimit != 0 {
+					// Without any splitting enabled the payload is written once
+					// and short writes are reported instead of retried.
+					continue
+				}
+				t.Run(fmt.Sprintf("packet=%t,record=%t,limit=%d", splitPacket, splitRecord, writeLimit), func(t *testing.T) {
+					underlying := &scriptedConn{writeLimit: writeLimit}
+					conn := tf.NewConn(underlying, context.Background(), splitPacket, splitRecord, time.Nanosecond)
+					_, err := conn.Write(firstHello)
+					require.NoError(t, err)
+					require.False(t, conn.WriterReplaceable())
+
+					underlying.writes = nil
+					underlying.writeCalls = 0
+					n, err := conn.Write(combined)
+					require.NoError(t, err)
+					require.Equal(t, len(combined), n)
+					require.True(t, conn.WriterReplaceable())
+					requireFragmentWire(t, underlying.joinedWrites(), combined, len(dummyCCS), splitRecord)
+					if writeLimit == 0 {
+						if splitPacket {
+							require.Greater(t, underlying.writeCalls, 1)
+						} else {
+							require.Equal(t, 1, underlying.writeCalls)
+						}
+					} else {
+						require.Greater(t, underlying.writeCalls, 1)
+					}
+				})
+			}
+		}
+	}
+}
+
+func requireFragmentWire(t *testing.T, wire []byte, payload []byte, prefixLen int, splitRecord bool) {
+	t.Helper()
+	if !splitRecord {
+		require.Equal(t, payload, wire)
+		return
+	}
+	require.GreaterOrEqual(t, len(wire), prefixLen)
+	require.Equal(t, payload[:prefixLen], wire[:prefixLen])
+	wire = wire[prefixLen:]
+	var body []byte
+	recordCount := 0
+	for len(wire) > 0 {
+		require.GreaterOrEqual(t, len(wire), 5)
+		require.Equal(t, payload[prefixLen:prefixLen+3], wire[:3])
+		recordLen := int(binary.BigEndian.Uint16(wire[3:5]))
+		require.GreaterOrEqual(t, len(wire), 5+recordLen)
+		body = append(body, wire[5:5+recordLen]...)
+		wire = wire[5+recordLen:]
+		recordCount++
+	}
+	require.Greater(t, recordCount, 0)
+	require.Equal(t, payload[prefixLen+5:], body)
 }
 
 type blockingWriteConn struct {
