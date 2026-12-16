@@ -48,6 +48,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 
+	// sing-shadowtls closes the connection as soon as TLSHandshake returns an
+	// error, which aborts the asynchronous REALITY decoy fallback. REALITY is
+	// not a supported TLS mode for shadowtls; other callers that own the
+	// connection (common/tls dialer, httpclient) preserve the fallback.
 	var tlsHandshakeFunc shadowtls.TLSHandshakeFunc
 	switch options.Version {
 	case 1, 2:

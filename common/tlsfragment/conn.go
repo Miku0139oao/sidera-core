@@ -8,7 +8,6 @@ import (
 	"net"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	C "github.com/Miku0139oao/sidera-core/constant"
@@ -19,13 +18,15 @@ import (
 
 type Conn struct {
 	net.Conn
-	tcpConn            *net.TCPConn
-	ctx                context.Context
-	writeAccess        sync.Mutex
-	firstPacketWritten atomic.Bool
-	splitPacket        bool
-	splitRecord        bool
-	fallbackDelay      time.Duration
+	tcpConn                 *net.TCPConn
+	ctx                     context.Context
+	writeAccess             sync.Mutex
+	firstClientHelloWritten bool
+	dummyCCSWritten         bool
+	handshakeFinished       bool
+	splitPacket             bool
+	splitRecord             bool
+	fallbackDelay           time.Duration
 }
 
 func NewConn(conn net.Conn, ctx context.Context, splitPacket bool, splitRecord bool, fallbackDelay time.Duration) *Conn {
@@ -51,7 +52,7 @@ func (c *Conn) Write(payload []byte) (n int, err error) {
 	defer c.writeAccess.Unlock()
 
 	// Some early connections use Write(nil) as a handshake trigger. Forward it,
-	// but do not consume the one ClientHello fragmentation opportunity.
+	// but do not consume the handshake state.
 	if len(payload) == 0 {
 		if err = c.ctx.Err(); err != nil {
 			return 0, err
@@ -64,14 +65,42 @@ func (c *Conn) Write(payload []byte) (n int, err error) {
 		}()
 		return c.Conn.Write(payload)
 	}
-	if c.firstPacketWritten.Load() {
+	if c.handshakeFinished {
 		return c.Conn.Write(payload)
 	}
 
-	serverName := IndexTLSServerName(payload)
-	splitIndexes := chooseSplitIndexes(serverName, len(payload))
-	fragments, ok := buildFragments(payload, splitIndexes, c.splitRecord)
-	if err := c.ctx.Err(); err != nil {
+	if !c.firstClientHelloWritten {
+		serverName := IndexTLSServerName(payload)
+		if serverName == nil {
+			c.handshakeFinished = true
+			return c.writeUnsplit(payload)
+		}
+		c.firstClientHelloWritten = true
+		return c.writeClientHello(payload, 0, serverName)
+	}
+
+	// A second ClientHello follows a HelloRetryRequest. uTLS (like browsers)
+	// may send a bare dummy ChangeCipherSpec record before it, which must stay
+	// in front of the re-framed records.
+	var prefixLen int
+	if !c.dummyCCSWritten && isDummyChangeCipherSpec(payload) {
+		c.dummyCCSWritten = true
+		if len(payload) == dummyCCSRecordLen {
+			return c.Conn.Write(payload)
+		}
+		prefixLen = dummyCCSRecordLen
+	}
+	c.handshakeFinished = true
+	recordView := payload[prefixLen:]
+	serverName := IndexTLSServerName(recordView)
+	if serverName == nil {
+		return c.Conn.Write(payload)
+	}
+	return c.writeClientHello(payload, prefixLen, serverName)
+}
+
+func (c *Conn) writeUnsplit(payload []byte) (n int, err error) {
+	if err = c.ctx.Err(); err != nil {
 		return 0, err
 	}
 	finishContextWrite := c.beginContextWrite()
@@ -80,21 +109,34 @@ func (c *Conn) Write(payload []byte) (n int, err error) {
 			err = contextErr
 		}
 	}()
+	return c.writeFirstUnsplit(payload)
+}
+
+func (c *Conn) writeClientHello(payload []byte, prefixLen int, serverName *MyServerName) (n int, err error) {
+	if err = c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	finishContextWrite := c.beginContextWrite()
+	defer func() {
+		if contextErr := finishContextWrite(); contextErr != nil {
+			err = contextErr
+		}
+	}()
+	if !c.splitPacket && !c.splitRecord {
+		return c.writeFirstUnsplit(payload)
+	}
+
+	recordView := payload[prefixLen:]
+	splitIndexes := chooseSplitIndexes(serverName, len(recordView))
+	fragments, ok := buildFragments(payload, prefixLen, splitIndexes, c.splitRecord)
 	if !ok {
 		return c.writeFirstUnsplit(payload)
 	}
 
-	var wireWritten int
-	defer func() {
-		if wireWritten > 0 {
-			c.firstPacketWritten.Store(true)
-		}
-	}()
-
 	if !c.splitPacket {
 		wirePayload := joinFragments(fragments)
-		wireWritten, err = writeFull(c.Conn.Write, wirePayload)
-		return callerBytesForWire(fragments, wireWritten), err
+		wireWritten, writeErr := writeFull(c.Conn.Write, wirePayload)
+		return callerBytesForWire(fragments, wireWritten), writeErr
 	}
 
 	if c.tcpConn != nil {
@@ -119,7 +161,6 @@ func (c *Conn) Write(payload []byte) (n int, err error) {
 				err = waitForDelay(c.ctx, c.fallbackDelay)
 			}
 		}
-		wireWritten += fragmentWritten
 		n += fragment.callerBytes(fragmentWritten)
 		if err != nil {
 			return n, err
@@ -132,9 +173,6 @@ func (c *Conn) writeFirstUnsplit(payload []byte) (int, error) {
 	n, err := c.Conn.Write(payload)
 	if n < 0 || n > len(payload) {
 		return 0, io.ErrShortWrite
-	}
-	if n > 0 {
-		c.firstPacketWritten.Store(true)
 	}
 	if n == 0 && err == nil {
 		err = io.ErrNoProgress
@@ -176,18 +214,26 @@ func (f wireFragment) callerBytes(wireBytes int) int {
 	return callerBytes
 }
 
-func buildFragments(payload []byte, splitIndexes []int, splitRecord bool) ([]wireFragment, bool) {
-	if len(splitIndexes) == 0 {
+// buildFragments splits payload at the given indexes, which are relative to
+// the ClientHello record starting at recordStart. Any bytes before recordStart
+// (a bare dummy ChangeCipherSpec) are kept in front of the first record.
+func buildFragments(payload []byte, recordStart int, splitIndexes []int, splitRecord bool) ([]wireFragment, bool) {
+	recordViewLen := len(payload) - recordStart
+	if len(splitIndexes) == 0 || recordViewLen < recordLayerHeaderLen {
 		return nil, false
 	}
 
 	boundaries := make([]int, 0, len(splitIndexes)+2)
 	boundaries = append(boundaries, 0)
 	for _, splitIndex := range splitIndexes {
-		if splitIndex <= recordLayerHeaderLen || splitIndex >= len(payload) || splitIndex <= boundaries[len(boundaries)-1] {
+		if splitIndex <= recordLayerHeaderLen || splitIndex >= recordViewLen {
 			continue
 		}
-		boundaries = append(boundaries, splitIndex)
+		boundary := recordStart + splitIndex
+		if boundary <= boundaries[len(boundaries)-1] || boundary >= len(payload) {
+			continue
+		}
+		boundaries = append(boundaries, boundary)
 	}
 	if len(boundaries) == 1 {
 		return nil, false
@@ -205,31 +251,40 @@ func buildFragments(payload []byte, splitIndexes []int, splitRecord bool) ([]wir
 			continue
 		}
 
-		payloadStart := start
 		if index == 0 {
-			payloadStart = recordLayerHeaderLen
+			// The first synthetic record absorbs any prefix bytes and the
+			// original record header, so its wire length equals end.
+			payloadStart := recordStart + recordLayerHeaderLen
+			fragmentPayloadLen := end - payloadStart
+			if fragmentPayloadLen < 0 || fragmentPayloadLen > int(^uint16(0)) {
+				return nil, false
+			}
+			wire := make([]byte, recordStart+recordLayerHeaderLen+fragmentPayloadLen)
+			copy(wire, payload[:recordStart])
+			copy(wire[recordStart:], payload[recordStart:recordStart+3])
+			binary.BigEndian.PutUint16(wire[recordStart+3:recordStart+5], uint16(fragmentPayloadLen))
+			copy(wire[recordStart+recordLayerHeaderLen:], payload[payloadStart:end])
+			fragments = append(fragments, wireFragment{
+				wire:             wire,
+				syntheticPrefix:  0,
+				callerPayloadLen: end,
+			})
+			continue
 		}
-		fragmentPayloadLen := end - payloadStart
+
+		fragmentPayloadLen := end - start
 		if fragmentPayloadLen < 0 || fragmentPayloadLen > int(^uint16(0)) {
 			return nil, false
 		}
 		wire := make([]byte, recordLayerHeaderLen+fragmentPayloadLen)
-		copy(wire[:3], payload[:3])
+		copy(wire[:3], payload[recordStart:recordStart+3])
 		binary.BigEndian.PutUint16(wire[3:5], uint16(fragmentPayloadLen))
-		copy(wire[recordLayerHeaderLen:], payload[payloadStart:end])
-
-		fragment := wireFragment{
+		copy(wire[recordLayerHeaderLen:], payload[start:end])
+		fragments = append(fragments, wireFragment{
 			wire:             wire,
 			syntheticPrefix:  recordLayerHeaderLen,
 			callerPayloadLen: end - start,
-		}
-		if index == 0 {
-			// The first synthetic record header replaces the caller's original
-			// record header byte-for-byte for write accounting purposes.
-			fragment.syntheticPrefix = 0
-			fragment.callerPayloadLen = end
-		}
-		fragments = append(fragments, fragment)
+		})
 	}
 	return fragments, true
 }
@@ -335,7 +390,9 @@ func (c *Conn) ReaderReplaceable() bool {
 }
 
 func (c *Conn) WriterReplaceable() bool {
-	return c.firstPacketWritten.Load()
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	return c.handshakeFinished
 }
 
 func (c *Conn) Upstream() any {

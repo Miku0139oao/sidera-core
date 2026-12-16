@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"math/rand"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -181,22 +182,37 @@ type utlsALPNWrapper struct {
 
 func (c *utlsALPNWrapper) HandshakeContext(ctx context.Context) error {
 	if len(c.nextProtocols) > 0 {
-		err := c.BuildHandshakeState()
+		err := c.applyNextProtos()
 		if err != nil {
 			return err
 		}
-		for _, extension := range c.Extensions {
-			if alpnExtension, isALPN := extension.(*utls.ALPNExtension); isALPN {
-				alpnExtension.AlpnProtocols = c.nextProtocols
-				err = c.BuildHandshakeState()
-				if err != nil {
-					return err
-				}
-				break
-			}
-		}
 	}
 	return c.UConn.HandshakeContext(ctx)
+}
+
+func (c *utlsALPNWrapper) applyNextProtos() error {
+	err := c.BuildHandshakeState()
+	if err != nil {
+		return err
+	}
+	c.Extensions = common.Filter(c.Extensions, func(extension utls.TLSExtension) bool {
+		switch extension := extension.(type) {
+		case *utls.ALPNExtension:
+			extension.AlpnProtocols = c.nextProtocols
+		case *utls.ApplicationSettingsExtension:
+			extension.SupportedProtocols = common.Filter(extension.SupportedProtocols, func(protocol string) bool {
+				return slices.Contains(c.nextProtocols, protocol)
+			})
+			return len(extension.SupportedProtocols) > 0
+		case *utls.ApplicationSettingsExtensionNew:
+			extension.SupportedProtocols = common.Filter(extension.SupportedProtocols, func(protocol string) bool {
+				return slices.Contains(c.nextProtocols, protocol)
+			})
+			return len(extension.SupportedProtocols) > 0
+		}
+		return true
+	})
+	return c.BuildHandshakeState()
 }
 
 func NewUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions) (Config, error) {
@@ -366,18 +382,24 @@ var (
 )
 
 func init() {
+	// Every fingerprint in this pool (the source of the "random" fingerprint)
+	// must send an X25519MLKEM768 key share ahead of X25519, otherwise Xray
+	// REALITY servers >= v26.9.9 reject the ClientHello. In metacubex/utls
+	// v1.8.7 HelloFirefox_Auto (Firefox_120), HelloSafari_Auto (Safari_16_0),
+	// HelloEdge_Auto (Edge_85) and HelloIOS_Auto (iOS_14) lack
+	// X25519MLKEM768; Firefox and Safari may be restored only after bumping
+	// utls to >= v1.9.0-alpha.1 (Firefox_148 / Safari_26_3).
 	modernFingerprints := []utls.ClientHelloID{
-		utls.HelloChrome_Auto,
-		utls.HelloFirefox_Auto,
-		utls.HelloEdge_Auto,
-		utls.HelloSafari_Auto,
-		utls.HelloIOS_Auto,
+		utls.HelloChrome_Auto, // HelloChrome_133 in metacubex/utls v1.8.7
+		utls.HelloChrome_131,
 	}
 	randomFingerprint = modernFingerprints[rand.Intn(len(modernFingerprints))]
 
 	weights := utls.DefaultWeights
 	weights.TLSVersMax_Set_VersionTLS13 = 1
 	weights.FirstKeyShare_Set_CurveP256 = 0
+	weights.CurveIDs_Append_X25519 = 1
+	weights.KeyShare_Append_RandomGroups = 1
 	randomizedFingerprint = utls.HelloRandomized
 	randomizedFingerprint.Seed, _ = utls.NewPRNGSeed()
 	randomizedFingerprint.Weights = &weights
