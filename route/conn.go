@@ -247,8 +247,16 @@ var packetRejectDrainTimeout = func() time.Duration {
 func drainRejectedPacketConnection(ctx context.Context, conn N.PacketConn) {
 	timeout := packetRejectDrainTimeout()
 	dropCtx, dropConn := canceler.NewPacketConn(ctx, conn, timeout)
+	// Cancellation of dropCtx must unblock a pending ReadPacket promptly.
+	// Poking the read deadline is not enough: after any packet has been
+	// read, canceler.TimeoutPacketConn treats the connection as active and
+	// re-arms a fresh full timeout when it sees a timeout error, and its
+	// TimerPacketConn fallback has no deadline support at all. Closing conn
+	// does not change the outcome because CloseOnHandshakeFailure closes it
+	// right after the drain anyway, so the caller's rejection error and the
+	// onClose report stay unchanged.
 	stop := context.AfterFunc(dropCtx, func() {
-		conn.SetReadDeadline(time.Now())
+		_ = conn.Close()
 	})
 	defer stop()
 	for {

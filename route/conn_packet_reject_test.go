@@ -15,6 +15,7 @@ import (
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/canceler"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -78,34 +79,56 @@ func (c *queuedRejectPacketConn) reads() int {
 type blockingRejectPacketConn struct {
 	entered           chan struct{}
 	enterOnce         sync.Once
+	blocked           chan struct{}
+	blockOnce         sync.Once
 	expired           chan struct{}
 	expireOnce        sync.Once
 	closedCh          chan struct{}
 	closeOnce         sync.Once
 	immediateDeadline time.Duration
+	packets           [][]byte
+	readPos           atomic.Int32
 }
 
 func newBlockingRejectPacketConn(immediateDeadline time.Duration) *blockingRejectPacketConn {
+	return newBlockingRejectPacketConnWithPackets(immediateDeadline)
+}
+
+func newBlockingRejectPacketConnWithPackets(immediateDeadline time.Duration, packets ...[]byte) *blockingRejectPacketConn {
 	return &blockingRejectPacketConn{
 		entered:           make(chan struct{}),
+		blocked:           make(chan struct{}),
 		expired:           make(chan struct{}),
 		closedCh:          make(chan struct{}),
 		immediateDeadline: immediateDeadline,
+		packets:           packets,
 	}
 }
 
-func (c *blockingRejectPacketConn) ReadPacket(*buf.Buffer) (M.Socksaddr, error) {
+func (c *blockingRejectPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 	c.enterOnce.Do(func() { close(c.entered) })
+	readPos := int(c.readPos.Load())
+	if readPos < len(c.packets) {
+		c.readPos.Store(int32(readPos + 1))
+		_, err := buffer.Write(c.packets[readPos])
+		if err != nil {
+			return M.Socksaddr{}, err
+		}
+		return M.Socksaddr{Port: 443}, nil
+	}
+	c.blockOnce.Do(func() { close(c.blocked) })
 	select {
-	case <-c.expired:
-		return M.Socksaddr{}, os.ErrDeadlineExceeded
 	case <-c.closedCh:
 		return M.Socksaddr{}, net.ErrClosed
+	case <-c.expired:
+		return M.Socksaddr{}, os.ErrDeadlineExceeded
 	}
 }
 
 func (c *blockingRejectPacketConn) WritePacket(*buf.Buffer, M.Socksaddr) error { return nil }
 
+// Close must be safe to call concurrently from the drain's cancellation
+// callback and from CloseOnHandshakeFailure.
 func (c *blockingRejectPacketConn) Close() error {
 	c.closeOnce.Do(func() { close(c.closedCh) })
 	return nil
@@ -122,6 +145,10 @@ func (c *blockingRejectPacketConn) SetReadDeadline(deadline time.Time) error {
 	return nil
 }
 
+func (c *blockingRejectPacketConn) reads() int {
+	return int(c.readPos.Load())
+}
+
 func (c *blockingRejectPacketConn) isClosed() bool {
 	select {
 	case <-c.closedCh:
@@ -129,6 +156,17 @@ func (c *blockingRejectPacketConn) isClosed() bool {
 	default:
 		return false
 	}
+}
+
+// noDeadlineRejectPacketConn behaves like a packet connection that cannot
+// support read deadlines, forcing canceler.NewPacketConn onto its
+// TimerPacketConn fallback.
+type noDeadlineRejectPacketConn struct {
+	*blockingRejectPacketConn
+}
+
+func (c *noDeadlineRejectPacketConn) SetReadDeadline(time.Time) error {
+	return errors.New("read deadlines are not supported")
 }
 
 type packetRejectTestLogger struct {
@@ -169,6 +207,7 @@ func (l *packetRejectTestLogger) errorMessages() []string {
 var (
 	_ N.PacketConn         = (*queuedRejectPacketConn)(nil)
 	_ N.PacketConn         = (*blockingRejectPacketConn)(nil)
+	_ N.PacketConn         = (*noDeadlineRejectPacketConn)(nil)
 	_ logger.ContextLogger = (*packetRejectTestLogger)(nil)
 )
 
@@ -370,4 +409,273 @@ func TestNewPacketConnectionNonRejectedErrorDoesNotDrain(t *testing.T) {
 		require.Empty(t, testLogger.debugMessages())
 		require.Len(t, testLogger.errorMessages(), 1)
 	})
+}
+
+func waitRejectDrainBlocked(t *testing.T, packetConn *blockingRejectPacketConn, expectedReads int) {
+	t.Helper()
+	select {
+	case <-packetConn.blocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain did not consume the queued packets and block")
+	}
+	require.Equal(t, expectedReads, packetConn.reads())
+}
+
+func waitRejectDrainDone(t *testing.T, done <-chan struct{}, message string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal(message)
+	}
+}
+
+func requireRejectedOnClose(t *testing.T, closed <-chan error, fragments ...string) {
+	t.Helper()
+	select {
+	case err := <-closed:
+		require.ErrorIs(t, err, adapter.ErrPacketConnectionRejected)
+		for _, fragment := range fragments {
+			require.ErrorContains(t, err, fragment)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("onClose was not invoked")
+	}
+}
+
+func TestNewPacketConnectionRejectedDrainStopsPromptlyAfterPacket(t *testing.T) {
+	t.Run("context_cancel", func(t *testing.T) {
+		shortenPacketRejectDrainTimeout(t, time.Hour)
+		testLogger := newPacketRejectTestLogger()
+		manager := NewConnectionManager(testLogger)
+		packetConn := newBlockingRejectPacketConnWithPackets(time.Second, []byte{1})
+		t.Cleanup(func() {
+			_ = packetConn.Close()
+			_ = manager.Close()
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		closed := make(chan error, 1)
+		done := make(chan struct{})
+		go func() {
+			manager.NewPacketConnection(ctx, &capturingConnDialer{
+				dialErr: E.Cause(adapter.ErrPacketConnectionRejected, "Xray Vision rejects UDP/443"),
+			}, packetConn, rejectedPacketConnectionContext(true), func(err error) {
+				closed <- err
+			})
+			close(done)
+		}()
+		waitRejectDrainBlocked(t, packetConn, 1)
+		select {
+		case <-done:
+			t.Fatal("drain finished before the context was canceled")
+		default:
+		}
+		cancel()
+		waitRejectDrainDone(t, done, "drain did not stop promptly after context cancellation once a packet was drained")
+		requireRejectedOnClose(t, closed, "Xray Vision rejects UDP/443", "open packet connection to 1.1.1.1:443")
+		require.True(t, packetConn.isClosed())
+		require.Len(t, testLogger.debugMessages(), 1)
+		require.Empty(t, testLogger.errorMessages())
+	})
+	t.Run("manager_close", func(t *testing.T) {
+		shortenPacketRejectDrainTimeout(t, time.Hour)
+		testLogger := newPacketRejectTestLogger()
+		manager := NewConnectionManager(testLogger)
+		packetConn := newBlockingRejectPacketConnWithPackets(time.Second, []byte{1})
+		closed := make(chan error, 1)
+		done := make(chan struct{})
+		go func() {
+			manager.NewPacketConnection(t.Context(), &capturingPacketDialer{
+				listenErr: E.Cause(adapter.ErrPacketConnectionRejected, "Xray Vision rejects UDP/443"),
+			}, packetConn, rejectedPacketConnectionContext(false), func(err error) {
+				closed <- err
+			})
+			close(done)
+		}()
+		waitRejectDrainBlocked(t, packetConn, 1)
+		managerClosed := make(chan struct{})
+		go func() {
+			_ = manager.Close()
+			close(managerClosed)
+		}()
+		select {
+		case <-managerClosed:
+		case <-time.After(2 * time.Second):
+			_ = packetConn.Close()
+			t.Fatal("ConnectionManager.Close did not return promptly after a packet was drained")
+		}
+		waitRejectDrainDone(t, done, "rejected packet connection did not finish after manager close")
+		requireRejectedOnClose(t, closed, "Xray Vision rejects UDP/443", "listen packet connection using ")
+		require.True(t, packetConn.isClosed())
+		require.Len(t, testLogger.debugMessages(), 1)
+		require.Empty(t, testLogger.errorMessages())
+	})
+}
+
+func TestNewPacketConnectionRejectedDrainUnblocksConnWithoutDeadlineSupport(t *testing.T) {
+	newNoDeadlineConn := func() *noDeadlineRejectPacketConn {
+		return &noDeadlineRejectPacketConn{blockingRejectPacketConn: newBlockingRejectPacketConn(time.Second)}
+	}
+	t.Run("context_cancel", func(t *testing.T) {
+		shortenPacketRejectDrainTimeout(t, time.Hour)
+		testLogger := newPacketRejectTestLogger()
+		manager := NewConnectionManager(testLogger)
+		packetConn := newNoDeadlineConn()
+		t.Cleanup(func() {
+			_ = packetConn.Close()
+			_ = manager.Close()
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		closed := make(chan error, 1)
+		done := make(chan struct{})
+		go func() {
+			manager.NewPacketConnection(ctx, &capturingConnDialer{
+				dialErr: E.Cause(adapter.ErrPacketConnectionRejected, "Xray Vision rejects UDP/443"),
+			}, packetConn, rejectedPacketConnectionContext(true), func(err error) {
+				closed <- err
+			})
+			close(done)
+		}()
+		waitRejectDrainBlocked(t, packetConn.blockingRejectPacketConn, 0)
+		select {
+		case <-done:
+			t.Fatal("drain finished before the context was canceled")
+		default:
+		}
+		cancel()
+		waitRejectDrainDone(t, done, "drain did not stop promptly after context cancellation without read deadline support")
+		requireRejectedOnClose(t, closed, "Xray Vision rejects UDP/443", "open packet connection to 1.1.1.1:443")
+		require.True(t, packetConn.isClosed())
+		require.Len(t, testLogger.debugMessages(), 1)
+		require.Empty(t, testLogger.errorMessages())
+	})
+	t.Run("manager_close", func(t *testing.T) {
+		shortenPacketRejectDrainTimeout(t, time.Hour)
+		testLogger := newPacketRejectTestLogger()
+		manager := NewConnectionManager(testLogger)
+		packetConn := newNoDeadlineConn()
+		closed := make(chan error, 1)
+		done := make(chan struct{})
+		go func() {
+			manager.NewPacketConnection(t.Context(), &capturingPacketDialer{
+				listenErr: E.Cause(adapter.ErrPacketConnectionRejected, "Xray Vision rejects UDP/443"),
+			}, packetConn, rejectedPacketConnectionContext(false), func(err error) {
+				closed <- err
+			})
+			close(done)
+		}()
+		waitRejectDrainBlocked(t, packetConn.blockingRejectPacketConn, 0)
+		managerClosed := make(chan struct{})
+		go func() {
+			_ = manager.Close()
+			close(managerClosed)
+		}()
+		select {
+		case <-managerClosed:
+		case <-time.After(2 * time.Second):
+			_ = packetConn.Close()
+			t.Fatal("ConnectionManager.Close did not return promptly without read deadline support")
+		}
+		waitRejectDrainDone(t, done, "rejected packet connection did not finish after manager close without read deadline support")
+		requireRejectedOnClose(t, closed, "Xray Vision rejects UDP/443", "listen packet connection using ")
+		require.True(t, packetConn.isClosed())
+		require.Len(t, testLogger.debugMessages(), 1)
+		require.Empty(t, testLogger.errorMessages())
+	})
+	t.Run("idle_timeout", func(t *testing.T) {
+		shortenPacketRejectDrainTimeout(t, 20*time.Millisecond)
+		testLogger := newPacketRejectTestLogger()
+		manager := NewConnectionManager(testLogger)
+		packetConn := newNoDeadlineConn()
+		t.Cleanup(func() {
+			_ = packetConn.Close()
+			_ = manager.Close()
+		})
+		closed := make(chan error, 1)
+		done := make(chan struct{})
+		go func() {
+			manager.NewPacketConnection(t.Context(), &capturingConnDialer{
+				dialErr: E.Cause(adapter.ErrPacketConnectionRejected, "Xray Vision rejects UDP/443"),
+			}, packetConn, rejectedPacketConnectionContext(true), func(err error) {
+				closed <- err
+			})
+			close(done)
+		}()
+		waitRejectDrainBlocked(t, packetConn.blockingRejectPacketConn, 0)
+		waitRejectDrainDone(t, done, "drain did not stop after the injectable drain timeout without read deadline support")
+		requireRejectedOnClose(t, closed, "Xray Vision rejects UDP/443", "open packet connection to 1.1.1.1:443")
+		require.True(t, packetConn.isClosed())
+		require.Len(t, testLogger.debugMessages(), 1)
+		require.Empty(t, testLogger.errorMessages())
+	})
+}
+
+func TestNewPacketConnectionRejectedDrainStopsOnContextCancelWithNestedTimeoutWrapper(t *testing.T) {
+	shortenPacketRejectDrainTimeout(t, time.Hour)
+	testLogger := newPacketRejectTestLogger()
+	manager := NewConnectionManager(testLogger)
+	inner := newBlockingRejectPacketConnWithPackets(time.Second, []byte{1})
+	t.Cleanup(func() {
+		_ = inner.Close()
+		_ = manager.Close()
+	})
+	innerParent, innerCancel := context.WithCancel(t.Context())
+	defer innerCancel()
+	_, packetConn := canceler.NewTimeoutPacketConn(innerParent, inner, time.Hour)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	closed := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		manager.NewPacketConnection(ctx, &capturingConnDialer{
+			dialErr: E.Cause(adapter.ErrPacketConnectionRejected, "Xray Vision rejects UDP/443"),
+		}, packetConn, rejectedPacketConnectionContext(true), func(err error) {
+			closed <- err
+		})
+		close(done)
+	}()
+	waitRejectDrainBlocked(t, inner, 1)
+	select {
+	case <-done:
+		t.Fatal("drain finished before the context was canceled")
+	default:
+	}
+	cancel()
+	waitRejectDrainDone(t, done, "drain did not stop promptly after context cancellation with a nested timeout wrapper")
+	requireRejectedOnClose(t, closed, "Xray Vision rejects UDP/443", "open packet connection to 1.1.1.1:443")
+	require.True(t, inner.isClosed())
+	require.Len(t, testLogger.debugMessages(), 1)
+	require.Empty(t, testLogger.errorMessages())
+}
+
+func TestNewPacketConnectionRejectedDrainIdleTimeoutWithNestedTimeoutWrapper(t *testing.T) {
+	shortenPacketRejectDrainTimeout(t, 20*time.Millisecond)
+	testLogger := newPacketRejectTestLogger()
+	manager := NewConnectionManager(testLogger)
+	inner := newBlockingRejectPacketConnWithPackets(time.Second, []byte{1})
+	t.Cleanup(func() {
+		_ = inner.Close()
+		_ = manager.Close()
+	})
+	innerParent, innerCancel := context.WithCancel(t.Context())
+	defer innerCancel()
+	_, packetConn := canceler.NewTimeoutPacketConn(innerParent, inner, time.Hour)
+	closed := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		manager.NewPacketConnection(t.Context(), &capturingConnDialer{
+			dialErr: E.Cause(adapter.ErrPacketConnectionRejected, "Xray Vision rejects UDP/443"),
+		}, packetConn, rejectedPacketConnectionContext(true), func(err error) {
+			closed <- err
+		})
+		close(done)
+	}()
+	waitRejectDrainBlocked(t, inner, 1)
+	waitRejectDrainDone(t, done, "drain did not stop after the injectable drain timeout with a nested timeout wrapper")
+	requireRejectedOnClose(t, closed, "Xray Vision rejects UDP/443", "open packet connection to 1.1.1.1:443")
+	require.True(t, inner.isClosed())
+	require.Len(t, testLogger.debugMessages(), 1)
+	require.Empty(t, testLogger.errorMessages())
 }
