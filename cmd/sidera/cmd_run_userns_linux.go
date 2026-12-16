@@ -68,11 +68,21 @@ func runInUserNamespaceIfNeeded(options option.Options, optionsList []*OptionsEn
 	err = command.Wait()
 	exitError, isExitError := E.Cast[*exec.ExitError](err)
 	if isExitError {
-		os.Exit(exitError.ExitCode())
+		os.Exit(usernsExitCode(exitError))
 	}
 	if err != nil {
 		return E.Cause(err, "wait user namespace child")
 	}
 	os.Exit(0)
 	return nil
+}
+
+// usernsExitCode converts the child process exit error into an exit code,
+// reporting the conventional 128+signal status when the child was
+// terminated by a signal.
+func usernsExitCode(exitError *exec.ExitError) int {
+	if status, loaded := exitError.Sys().(syscall.WaitStatus); loaded && status.Signaled() {
+		return 128 + int(status.Signal())
+	}
+	return exitError.ExitCode()
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
@@ -290,11 +291,17 @@ func (d *DefaultDialer) DialContext(ctx context.Context, network string, address
 		return d.trackConn(listener.ListenNetworkNamespace[net.Conn](ctx, d.netns, func() (net.Conn, error) {
 			switch N.NetworkName(network) {
 			case N.NetworkUDP:
-				if !address.IsIPv6() {
-					return d.udpDialer4.DialContext(ctx, network, address.String())
-				} else {
+				dialUDP := func() (net.Conn, error) {
+					if !address.IsIPv6() {
+						return d.udpDialer4.DialContext(ctx, network, address.String())
+					}
 					return d.udpDialer6.DialContext(ctx, network, address.String())
 				}
+				conn, err := dialUDP()
+				if err == nil && runtime.GOOS == "darwin" {
+					conn, err = avoidDarwinTunUDPPort(ctx, conn, dialUDP)
+				}
+				return conn, err
 			}
 			if !address.IsIPv6() {
 				return DialSlowContext(&d.dialer4, ctx, network, address)
@@ -368,13 +375,25 @@ func (d *DefaultDialer) ListenPacket(ctx context.Context, destination M.Socksadd
 					return d.autoDetectBindFunc(network, destination.String(), conn)
 				})
 			}
+			var network, address string
 			if destination.IsIPv6() {
-				return listenConfig.ListenPacket(ctx, N.NetworkUDP, d.udpAddr6)
+				network = N.NetworkUDP
+				address = d.udpAddr6
 			} else if destination.IsIPv4() && !destination.Addr.IsUnspecified() {
-				return listenConfig.ListenPacket(ctx, N.NetworkUDP+"4", d.udpAddr4)
+				network = N.NetworkUDP + "4"
+				address = d.udpAddr4
 			} else {
-				return listenConfig.ListenPacket(ctx, N.NetworkUDP, d.udpAddr4)
+				network = N.NetworkUDP
+				address = d.udpAddr4
 			}
+			dialPacket := func() (net.PacketConn, error) {
+				return listenConfig.ListenPacket(ctx, network, address)
+			}
+			packetConn, err := dialPacket()
+			if err == nil && runtime.GOOS == "darwin" {
+				packetConn, err = avoidDarwinTunUDPPort(ctx, packetConn, dialPacket)
+			}
+			return packetConn, err
 		}))
 	} else {
 		return d.ListenSerialInterfacePacket(ctx, destination, d.networkStrategy, d.networkType, d.fallbackNetworkType, d.networkFallbackDelay)
