@@ -234,13 +234,32 @@ func (l *Listener) loopUDPOut() {
 		packets = packets[:0]
 		buffers = buffers[:0]
 		destinations = destinations[:0]
-		if err != nil {
-			if l.shutdown.Load() && E.IsClosed(err) {
-				return
-			}
-			l.logger.Error("udp listener write back: ", err)
+		if l.handleUDPWriteError(err) {
+			return
 		}
 	}
+}
+
+// isPacketTooBig reports the send error returned when a single datagram does
+// not fit the route MTU or the socket send buffer. Such a packet only affects
+// itself and must not tear down the shared write-back loop.
+func isPacketTooBig(err error) bool {
+	if runtime.GOOS == "windows" {
+		return errors.Is(err, syscall.Errno(10040))
+	}
+	return errors.Is(err, syscall.EMSGSIZE)
+}
+
+// handleUDPWriteError reports whether the write-back loop must stop.
+func (l *Listener) handleUDPWriteError(err error) bool {
+	if err == nil || isPacketTooBig(err) {
+		return false
+	}
+	if l.shutdown.Load() && E.IsClosed(err) {
+		return true
+	}
+	l.logger.Error("udp listener write back: ", err)
+	return false
 }
 
 func (l *Listener) releasePacketOutbound() {
