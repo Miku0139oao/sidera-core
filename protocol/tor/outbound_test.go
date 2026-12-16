@@ -149,6 +149,9 @@ func TestTorHelperProcess(t *testing.T) {
 }
 
 func TestTorOutboundStartDoesNotWaitForBootstrap(t *testing.T) {
+	if raceDetectorEnabled {
+		t.Skip("bine Tor.Close races with its fixed 300ms process-exit wait under -race")
+	}
 	ctx := t.Context()
 
 	exe, err := os.Executable()
