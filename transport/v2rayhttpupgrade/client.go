@@ -23,6 +23,10 @@ import (
 
 var _ adapter.V2RayClientTransport = (*Client)(nil)
 
+// handshakeTimeout bounds the http-upgrade handshake after the TCP connection
+// is established. It is a variable so tests can shorten it.
+var handshakeTimeout = C.TCPTimeout
+
 type Client struct {
 	dialer     N.Dialer
 	serverAddr M.Socksaddr
@@ -84,7 +88,7 @@ func (c *Client) DialContext(ctx context.Context) (result net.Conn, resultErr er
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
 	rawConn := conn
 	cancellationDone := make(chan struct{})
