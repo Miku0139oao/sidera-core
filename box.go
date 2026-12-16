@@ -514,6 +514,10 @@ func New(options Options) (result *Box, resultErr error) {
 		timeService.TimeService = ntpService
 		instance.internalService = append(instance.internalService, adapter.NewLifecycleService(ntpService, "ntp service"))
 	}
+	err = router.ValidateRuleActions()
+	if err != nil {
+		return nil, E.Cause(err, "initialize router")
+	}
 	constructionComplete = true
 	return instance, nil
 }
