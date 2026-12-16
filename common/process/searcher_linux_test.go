@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -123,4 +124,48 @@ func TestLinuxSearcherReportsEveryProcessSharingSocket(t *testing.T) {
 	require.Equal(t, info.ProcessPaths[0], info.ProcessPath)
 	require.Contains(t, info.ProcessPaths, executable)
 	require.Contains(t, info.ProcessPaths, childPath)
+}
+
+func TestProcessPathOfReplacedExecutable(t *testing.T) {
+	t.Parallel()
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("sleep binary not available: ", err)
+	}
+	content, err := os.ReadFile(sleepPath)
+	require.NoError(t, err)
+	tmpPath := filepath.Join(t.TempDir(), "sleep")
+	require.NoError(t, os.WriteFile(tmpPath, content, 0o755))
+
+	socketConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	inode := socketInode(t, socketConn)
+	socketFile, err := socketConn.File()
+	require.NoError(t, err)
+
+	child := exec.Command(tmpPath, "30")
+	child.ExtraFiles = []*os.File{socketFile}
+	require.NoError(t, child.Start())
+	t.Cleanup(func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	})
+	require.NoError(t, socketFile.Close())
+	require.NoError(t, socketConn.Close())
+	// Removing the running executable makes /proc/<pid>/exe report the path
+	// with a " (deleted)" suffix.
+	require.NoError(t, os.Remove(tmpPath))
+
+	var processPaths []string
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		allPaths, err := buildProcessPathByUIDCache(processPathsAllUsers)
+		require.NoError(t, err)
+		processPaths = allPaths[inode]
+		if len(processPaths) > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	require.Equal(t, []string{tmpPath}, processPaths)
 }

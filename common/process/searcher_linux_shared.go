@@ -441,6 +441,9 @@ func buildProcessPathByUIDCache(uid uint32) (map[uint32][]string, error) {
 			}
 			return nil, err
 		}
+		// The kernel appends this marker when the executable was replaced or
+		// removed while the process is still running.
+		exePath = strings.TrimSuffix(exePath, " (deleted)")
 		fds, err := os.ReadDir(fdPath)
 		if err != nil {
 			continue
