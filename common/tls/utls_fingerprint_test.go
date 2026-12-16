@@ -69,3 +69,12 @@ func TestRandomUTLSFingerprintSendsMLKEM(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, randomFingerprint, randomID)
 }
+
+func TestRandomizedUTLSFingerprintAlwaysSendsMLKEM(t *testing.T) {
+	for i := 0; i < 32; i++ {
+		uConn := buildUTLSTestHandshakeState(t, randomizedFingerprint)
+		require.NotNil(t, uConn.HandshakeState.State13.KeyShareKeys.MlkemEcdhe)
+		require.NotNil(t, uConn.HandshakeState.State13.KeyShareKeys.Ecdhe)
+		requireUTLSSupportsMLKEM(t, uConn)
+	}
+}
