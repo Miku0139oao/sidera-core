@@ -118,12 +118,22 @@ func (h *Outbound) fetchMyAddresses() {
 			continue
 		}
 		found = true
-		myAddresses = append(myAddresses, myInterface.Addresses...)
+		myAddresses = appendMyAddresses(myAddresses, myInterface.Addresses)
 	}
 	if !found {
 		return
 	}
 	h.myAddresses.Store(myAddresses)
+}
+
+func appendMyAddresses(myAddresses []netip.Prefix, addresses []netip.Prefix) []netip.Prefix {
+	for _, prefix := range addresses {
+		if prefix.Addr().Is6() && prefix.Addr().IsLinkLocalUnicast() {
+			prefix = netip.PrefixFrom(prefix.Addr(), prefix.Addr().BitLen())
+		}
+		myAddresses = append(myAddresses, prefix)
+	}
+	return myAddresses
 }
 
 func (h *Outbound) InterfaceUpdated() {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,6 +66,11 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 	}
 	if len(outbound.tags) == 0 {
 		return nil, E.New("missing tags")
+	}
+	for i, tag := range outbound.tags {
+		if slices.Contains(outbound.tags[:i], tag) {
+			return nil, E.New("duplicate tag: ", tag)
+		}
 	}
 	return outbound, nil
 }
@@ -156,7 +162,10 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	s.group.history.DeleteURLTestHistory(outbound.Tag())
+	if !E.IsClosedOrCanceled(err) {
+		s.group.history.DeleteURLTestHistory(RealTag(outbound))
+		s.group.performUpdateCheck()
+	}
 	return nil, err
 }
 
@@ -174,7 +183,10 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	s.group.history.DeleteURLTestHistory(outbound.Tag())
+	if !E.IsClosedOrCanceled(err) {
+		s.group.history.DeleteURLTestHistory(RealTag(outbound))
+		s.group.performUpdateCheck()
+	}
 	return nil, err
 }
 
@@ -185,7 +197,16 @@ func (s *URLTest) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 
 func (s *URLTest) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = interrupt.ContextWithIsExternalConnection(ctx)
-	s.connection.NewPacketConnection(ctx, s, conn, metadata, onClose)
+	s.group.Touch()
+	outbound := s.group.selected(N.NetworkUDP)
+	if outbound == nil {
+		outbound, _ = s.group.Select(N.NetworkUDP)
+	}
+	if outboundHandler, isHandler := outbound.(adapter.PacketConnectionHandler); isHandler {
+		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)
+	} else {
+		s.connection.NewPacketConnection(ctx, s, conn, metadata, onClose)
+	}
 }
 
 type URLTestGroup struct {

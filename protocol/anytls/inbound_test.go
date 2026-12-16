@@ -73,7 +73,7 @@ func TestRoutedConnectionKeepsSessionContext(t *testing.T) {
 	}
 	serverConn, clientConn := net.Pipe()
 	defer clientConn.Close()
-	sessionCtx, sessionCancel := context.WithCancel(context.Background())
+	sessionCtx, sessionCancel := context.WithCancel(adapter.WithContext(context.Background(), &adapter.InboundContext{}))
 	defer sessionCancel()
 
 	(*inboundHandler)(inbound).NewConnectionEx(sessionCtx, serverConn, adapter.InboundContext{}.Source, adapter.InboundContext{}.Destination, nil)
@@ -238,7 +238,7 @@ func TestCloseCancelsAndJoinsStreamHandlers(t *testing.T) {
 	}
 	serverConn, clientConn := net.Pipe()
 	defer clientConn.Close()
-	sessionCtx, sessionCancel := context.WithCancel(context.Background())
+	sessionCtx, sessionCancel := context.WithCancel(adapter.WithContext(context.Background(), &adapter.InboundContext{}))
 	tracked := make(chan bool, 1)
 	handlerDone := make(chan struct{})
 	go func() {
