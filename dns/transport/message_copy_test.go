@@ -44,11 +44,11 @@ func TestConcurrentRequestPackingDoesNotMutateSharedMessage(t *testing.T) {
 	transport := &UDPTransport{}
 	conn := &discardConn{}
 	var group sync.WaitGroup
-	for worker := 0; worker < 8; worker++ {
+	for worker := range 8 {
 		group.Add(1)
 		go func(worker int) {
 			defer group.Done()
-			for iteration := 0; iteration < 16; iteration++ {
+			for iteration := range 16 {
 				queryId := uint16(worker<<8 | iteration)
 				err := transport.writeQuery(conn, shared, queryId)
 				if err != nil {

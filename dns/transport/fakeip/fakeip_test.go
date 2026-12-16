@@ -110,15 +110,13 @@ func TestStoreConcurrentCreateAndReset(t *testing.T) {
 			}
 		}(worker)
 	}
-	group.Add(1)
-	go func() {
-		defer group.Done()
+	group.Go(func() {
 		for range 50 {
 			if resetErr := store.Reset(); resetErr != nil {
 				t.Errorf("Reset failed: %v", resetErr)
 				return
 			}
 		}
-	}()
+	})
 	group.Wait()
 }

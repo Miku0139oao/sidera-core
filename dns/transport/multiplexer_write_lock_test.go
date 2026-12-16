@@ -64,7 +64,7 @@ func TestMultiplexerSerializesConcurrentWrites(t *testing.T) {
 		cancels   []context.CancelFunc
 	)
 	start.Add(1)
-	for index := 0; index < queryCount; index++ {
+	for index := range queryCount {
 		message := new(mDNS.Msg)
 		message.SetQuestion("write-lock-"+string(rune('a'+index))+".example.", mDNS.TypeA)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

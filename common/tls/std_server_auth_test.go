@@ -10,6 +10,7 @@ import (
 	"github.com/Miku0139oao/sidera-core/option"
 	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/common/logger"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,7 +77,7 @@ func TestSTDServerCertificateUpdatedConcurrentReload(t *testing.T) {
 
 	var waitGroup sync.WaitGroup
 	reloadErrors := make(chan error, 32)
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		waitGroup.Add(2)
 		go func() {
 			defer waitGroup.Done()

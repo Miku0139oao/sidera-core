@@ -9,6 +9,7 @@ import (
 	"github.com/Miku0139oao/sidera-core/option"
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/logger"
+
 	"github.com/stretchr/testify/require"
 )
 

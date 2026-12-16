@@ -174,7 +174,7 @@ func TestMultiplexMaxConnectionsReusesSessions(t *testing.T) {
 			stream.Close()
 		}
 	}()
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		conn, err := client.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("example.com:443"))
 		if err != nil {
 			t.Fatalf("dial stream %d: %v", i, err)

@@ -154,19 +154,13 @@ func TestTProxyPacketWriterConcurrentClose(t *testing.T) {
 		w := newTestTProxyWriter(t, source, destination)
 		var waitGroup sync.WaitGroup
 		for range 4 {
-			waitGroup.Add(1)
-			go func() {
-				defer waitGroup.Done()
+			waitGroup.Go(func() {
 				for range 50 {
 					_ = w.WritePacket(testBuffer(), destination)
 				}
-			}()
+			})
 		}
-		waitGroup.Add(1)
-		go func() {
-			defer waitGroup.Done()
-			w.close()
-		}()
+		waitGroup.Go(w.close)
 		waitGroup.Wait()
 		w.close()
 		_, err := w.cachedConn()

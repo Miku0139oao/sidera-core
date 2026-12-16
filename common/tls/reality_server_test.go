@@ -13,8 +13,9 @@ import (
 	"time"
 
 	"github.com/Miku0139oao/sidera-core/option"
-	utls "github.com/metacubex/utls"
 	"github.com/sagernet/sing/common/json/badoption"
+
+	utls "github.com/metacubex/utls"
 	"github.com/stretchr/testify/require"
 )
 

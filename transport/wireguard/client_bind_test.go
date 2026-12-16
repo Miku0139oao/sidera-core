@@ -179,18 +179,16 @@ func TestClientBindConcurrentSendReceive(t *testing.T) {
 	receive := receiveFunctions[0]
 	start := make(chan struct{})
 	var sendGroup sync.WaitGroup
-	for i := 0; i < 4; i++ {
-		sendGroup.Add(1)
-		go func() {
-			defer sendGroup.Done()
+	for range 4 {
+		sendGroup.Go(func() {
 			<-start
-			for j := 0; j < 16; j++ {
+			for range 16 {
 				err := bind.Send([][]byte{make([]byte, 8)}, sinkEndpoint, 0)
 				if err != nil {
 					return
 				}
 			}
-		}()
+		})
 	}
 	resultChannel := make(chan clientBindReceiveResult, 1)
 	go func() {

@@ -2,7 +2,6 @@ package mixed
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -16,6 +15,7 @@ import (
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/common/logger"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,8 +29,7 @@ func testListenPort(t *testing.T) uint16 {
 
 func TestUnauthenticatedConnectKeepsErrorResponse(t *testing.T) {
 	port := testListenPort(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	inbound, err := NewInbound(ctx, nil, logger.NOP(), "test", option.HTTPMixedInboundOptions{
 		ListenOptions: option.ListenOptions{
 			Listen:     common.Ptr(badoption.Addr(netip.MustParseAddr("127.0.0.1"))),

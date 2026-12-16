@@ -157,10 +157,8 @@ func TestRuleSetItemMatchWithConcurrentClose(t *testing.T) {
 	require.NoError(t, item.Start())
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
-	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 4 {
+		wg.Go(func() {
 			metadata := &adapter.InboundContext{}
 			for {
 				select {
@@ -171,7 +169,7 @@ func TestRuleSetItemMatchWithConcurrentClose(t *testing.T) {
 				item.Match(metadata)
 				item.ContainsDestinationIPCIDRRule()
 			}
-		}()
+		})
 	}
 	require.NoError(t, item.Close())
 	require.NoError(t, item.Close())

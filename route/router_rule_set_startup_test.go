@@ -36,7 +36,7 @@ func (s *ruleSetStartupRuleSet) RegisterCallback(adapter.RuleSetUpdateCallback) 
 	return nil
 }
 func (s *ruleSetStartupRuleSet) UnregisterCallback(*list.Element[adapter.RuleSetUpdateCallback]) {}
-func (s *ruleSetStartupRuleSet) Close() error { return nil }
+func (s *ruleSetStartupRuleSet) Close() error                                                    { return nil }
 
 func (s *ruleSetStartupRuleSet) Match(*adapter.InboundContext) bool { return s.matches.Load() }
 

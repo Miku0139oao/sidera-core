@@ -111,7 +111,7 @@ func TestNewDNSConnectionSerializesConcurrentWrites(t *testing.T) {
 	}()
 
 	var queries []streamDNSQuery
-	for index := 0; index < 2; index++ {
+	for index := range 2 {
 		message := new(mDNS.Msg)
 		message.SetQuestion("pipelined.example.", mDNS.TypeA)
 		message.Id = uint16(index + 1)
@@ -126,13 +126,11 @@ func TestNewDNSConnectionSerializesConcurrentWrites(t *testing.T) {
 
 	var callbacks sync.WaitGroup
 	for _, query := range queries {
-		callbacks.Add(1)
-		go func() {
-			defer callbacks.Done()
+		callbacks.Go(func() {
 			response := new(mDNS.Msg)
 			response.SetReply(query.message)
 			query.callback(response, nil)
-		}()
+		})
 	}
 	callbacks.Wait()
 
@@ -223,13 +221,11 @@ func TestNewDNSPacketConnectionSerializesConcurrentWrites(t *testing.T) {
 	queries := []streamDNSQuery{<-router.queries, <-router.queries}
 	var callbacks sync.WaitGroup
 	for _, query := range queries {
-		callbacks.Add(1)
-		go func() {
-			defer callbacks.Done()
+		callbacks.Go(func() {
 			response := new(mDNS.Msg)
 			response.SetReply(query.message)
 			query.callback(response, nil)
-		}()
+		})
 	}
 	callbacks.Wait()
 

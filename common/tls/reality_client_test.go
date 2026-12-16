@@ -23,9 +23,10 @@ import (
 	"testing"
 	"time"
 
-	utls "github.com/metacubex/utls"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
+
+	utls "github.com/metacubex/utls"
 	"golang.org/x/net/http2"
 )
 

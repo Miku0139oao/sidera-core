@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,8 +37,7 @@ func TestUDPAssociateSetsOriginDestination(t *testing.T) {
 	listenPort := uint16(portProbe.Addr().(*net.TCPAddr).Port)
 	require.NoError(t, portProbe.Close())
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	router := &originCaptureRouter{packetMetadata: make(chan adapter.InboundContext, 1)}
 	inbound, err := NewInbound(ctx, router, logger.NOP(), "test", option.SocksInboundOptions{
 		ListenOptions: option.ListenOptions{

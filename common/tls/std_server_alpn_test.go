@@ -11,6 +11,7 @@ import (
 	"github.com/Miku0139oao/sidera-core/option"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/service"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -62,7 +63,7 @@ func newALPNTestServer(t *testing.T, nextProtos []string) ServerConfig {
 	return serverConfig
 }
 
-func handshakeSTDServerWithALPN(t *testing.T, serverConfig ServerConfig, serverName string, nextProtos []string) (serverErr error, clientErr error, clientProtocol string) {
+func handshakeSTDServerWithALPN(t *testing.T, serverConfig ServerConfig, serverName string, nextProtos []string) (clientProtocol string, serverErr error, clientErr error) {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
@@ -88,7 +89,7 @@ func handshakeSTDServerWithALPN(t *testing.T, serverConfig ServerConfig, serverN
 		clientProtocol = clientTLSConn.ConnectionState().NegotiatedProtocol
 	}
 	serverErr = <-serverResult
-	return serverErr, clientErr, clientProtocol
+	return clientProtocol, serverErr, clientErr
 }
 
 func TestSTDServerACMEALPNNegotiation(t *testing.T) {
@@ -130,14 +131,14 @@ func TestSTDServerACMEALPNNegotiation(t *testing.T) {
 	})
 
 	t.Run("handshake h2 without ALPN configured", func(t *testing.T) {
-		serverErr, clientErr, clientProtocol := handshakeSTDServerWithALPN(t, serverConfig, "example.com", []string{"h2"})
+		clientProtocol, serverErr, clientErr := handshakeSTDServerWithALPN(t, serverConfig, "example.com", []string{"h2"})
 		require.NoError(t, clientErr)
 		require.NoError(t, serverErr)
 		require.Empty(t, clientProtocol)
 	})
 
 	t.Run("handshake acme-tls/1", func(t *testing.T) {
-		serverErr, clientErr, clientProtocol := handshakeSTDServerWithALPN(t, serverConfig, "example.com", []string{acmeNextProto})
+		clientProtocol, serverErr, clientErr := handshakeSTDServerWithALPN(t, serverConfig, "example.com", []string{acmeNextProto})
 		require.NoError(t, clientErr)
 		require.NoError(t, serverErr)
 		require.Equal(t, acmeNextProto, clientProtocol)

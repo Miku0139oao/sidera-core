@@ -15,6 +15,7 @@ import (
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/option"
+
 	"github.com/cretz/bine/process"
 )
 
@@ -148,8 +149,7 @@ func TestTorHelperProcess(t *testing.T) {
 }
 
 func TestTorOutboundStartDoesNotWaitForBootstrap(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	exe, err := os.Executable()
 	if err != nil {

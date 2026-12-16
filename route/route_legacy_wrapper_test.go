@@ -145,7 +145,7 @@ func TestRoutePacketConnectionLegacyWrapperReturnsOnRoutingError(t *testing.T) {
 func legacyWrapperDetourMetadata() adapter.InboundContext {
 	return adapter.InboundContext{
 		Inbound:       "original",
-		InboundDetour: "detour",
+		InboundDetour: "detour", //nolint:staticcheck
 	}
 }
 
