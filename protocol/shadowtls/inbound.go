@@ -83,7 +83,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		return nil, err
 	}
 	serviceUsers := common.Map(options.Users, func(it option.ShadowTLSUser) shadowtls.User {
-		return (shadowtls.User)(it)
+		return shadowtls.User(it)
 	})
 	var managedUsers []adapter.ManagedUser
 	if options.Version == 3 {
@@ -220,10 +220,22 @@ func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, sou
 	//nolint:staticcheck
 	metadata.Source = source
 	metadata.Destination = destination
-	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
+	// Only ShadowTLS v3 authenticates users and stores the authenticated user
+	// name as a string in the context. ShadowTLS v1 and v2 never set an auth
+	// identity, so a string auth user observed here belongs to an outer inbound
+	// whose services store raw credentials there; that credential must not
+	// replace the outer adapter user or reach route rules, accounting and logs.
+	var userName string
+	if h.version == 3 {
+		userName, _ = auth.UserFromContext[string](ctx)
+	}
+	if userName != "" {
 		metadata.User = userName
 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 	} else {
+		if outerContext := adapter.ContextFrom(ctx); outerContext != nil {
+			metadata.User = outerContext.User
+		}
 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	}
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)

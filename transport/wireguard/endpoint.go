@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/Miku0139oao/sidera-core/common/dialer"
@@ -27,6 +28,19 @@ import (
 	"go4.org/netipx"
 )
 
+// endpointDevice is the subset of *device.Device that Endpoint drives for
+// pause, rebind and close. It is an interface so tests can inject a fake
+// device and observe calls.
+type endpointDevice interface {
+	Up() error
+	Down() error
+	BindUpdate() error
+	Close()
+	InputPackets(packets []*device.InputPacketRef) []*device.InputPacketRef
+}
+
+var _ endpointDevice = (*device.Device)(nil)
+
 type Endpoint struct {
 	options        EndpointOptions
 	peers          []peerConfig
@@ -34,11 +48,16 @@ type Endpoint struct {
 	allowedAddress []netip.Prefix
 	tunDevice      Device
 	returnDevice   *returnDeviceWrapper
-	device         *device.Device
+	device         endpointDevice
 	allowedIPs     *device.AllowedIPs
 	egressPool     *tun.UDPEgressPool
 	pause          pause.Manager
 	pauseCallback  *list.Element[pause.Callback]
+	stateAccess    sync.Mutex
+	// pauseUpdateDispatcher starts pause-driven state updates asynchronously.
+	// Tests may set it to join dispatched updates; nil dispatches on a new
+	// goroutine.
+	pauseUpdateDispatcher func(func())
 }
 
 func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
@@ -169,17 +188,15 @@ func (e *Endpoint) Start(resolve bool) error {
 		}
 		bind = standardBind
 	} else {
-		var (
-			isConnect   bool
-			connectAddr netip.AddrPort
-			reserved    [3]uint8
-		)
-		if len(e.peers) == 1 && e.peers[0].endpoint.IsValid() {
-			isConnect = true
-			connectAddr = e.peers[0].endpoint
+		destination := M.Socksaddr{Addr: netip.IPv4Unspecified()}
+		var reserved [3]uint8
+		if len(e.peers) == 1 {
 			reserved = e.peers[0].reserved
+			if e.peers[0].endpoint.IsValid() {
+				destination = M.SocksaddrFromNetIP(e.peers[0].endpoint)
+			}
 		}
-		bind = NewClientBind(e.options.Context, e.options.Logger, e.options.Dialer, isConnect, connectAddr, reserved)
+		bind = NewClientBind(e.options.Context, e.options.Logger, e.options.Dialer, destination, reserved)
 	}
 	if isUDPListener || len(e.peers) > 1 {
 		for _, peer := range e.peers {
@@ -244,6 +261,8 @@ func (e *Endpoint) Close() error {
 		e.egressPool.Close()
 		e.egressPool = nil
 	}
+	e.stateAccess.Lock()
+	defer e.stateAccess.Unlock()
 	if e.device != nil {
 		e.device.Down()
 		e.device.Close()
@@ -261,7 +280,9 @@ func (e *Endpoint) Lookup(address netip.Addr) *device.Peer {
 }
 
 func (e *Endpoint) BindUpdate() error {
-	if e.device == nil {
+	e.stateAccess.Lock()
+	defer e.stateAccess.Unlock()
+	if e.device == nil || e.pause != nil && e.pause.IsNetworkPaused() {
 		return nil
 	}
 	return e.device.BindUpdate()
@@ -269,9 +290,47 @@ func (e *Endpoint) BindUpdate() error {
 
 func (e *Endpoint) onPauseUpdated(event int) {
 	switch event {
-	case pause.EventDevicePaused, pause.EventNetworkPause:
+	case pause.EventDevicePaused:
+		e.dispatchPauseUpdate(func() { e.updateDevicePause(true) })
+	case pause.EventDeviceWake:
+		e.dispatchPauseUpdate(func() { e.updateDevicePause(false) })
+	case pause.EventNetworkPause:
+		e.dispatchPauseUpdate(func() { e.updateNetworkPause(true) })
+	case pause.EventNetworkWake:
+		e.dispatchPauseUpdate(func() { e.updateNetworkPause(false) })
+	}
+}
+
+func (e *Endpoint) dispatchPauseUpdate(update func()) {
+	if e.pauseUpdateDispatcher != nil {
+		e.pauseUpdateDispatcher(update)
+		return
+	}
+	go update()
+}
+
+func (e *Endpoint) updateNetworkPause(paused bool) {
+	e.stateAccess.Lock()
+	defer e.stateAccess.Unlock()
+	if e.device == nil || paused != e.pause.IsNetworkPaused() {
+		return
+	}
+	if paused {
 		e.device.Down()
-	case pause.EventDeviceWake, pause.EventNetworkWake:
+	} else {
+		e.device.Up()
+	}
+}
+
+func (e *Endpoint) updateDevicePause(paused bool) {
+	e.stateAccess.Lock()
+	defer e.stateAccess.Unlock()
+	if e.device == nil || paused != e.pause.IsDevicePaused() {
+		return
+	}
+	if paused {
+		e.device.Down()
+	} else {
 		e.device.Up()
 	}
 }

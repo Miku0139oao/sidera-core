@@ -28,7 +28,14 @@ func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.VLESSOutboundOptions](registry, C.TypeVLESS, NewOutbound)
 }
 
-var _ adapter.OutboundWithMultiplex = (*Outbound)(nil)
+var (
+	_ adapter.OutboundWithMultiplex = (*Outbound)(nil)
+
+	// errXrayVisionRejectUDP443 is returned wrapped around
+	// adapter.ErrPacketConnectionRejected so the route ConnectionManager drains
+	// the inbound packet connection before reporting the failure.
+	errXrayVisionRejectUDP443 = E.Cause(adapter.ErrPacketConnectionRejected, "Xray Vision rejects UDP/443")
+)
 
 type Outbound struct {
 	outbound.Adapter
@@ -71,7 +78,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		if err != nil {
 			return nil, err
 		}
-		outbound.tlsDialer = tls.NewDialer(outboundDialer, outbound.tlsConfig)
+		if outbound.tlsConfig != nil {
+			outbound.tlsDialer = tls.NewDialer(outboundDialer, outbound.tlsConfig)
+		}
 	}
 	if options.Encryption != "" {
 		outbound.encryption, err = xrayencryption.ParseEncryption(options.Encryption)
@@ -130,6 +139,11 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		case N.NetworkUDP:
 			h.logger.InfoContext(ctx, "outbound multiplex packet connection to ", destination)
 		}
+		// sing-mux opens one shared stream without consulting the vlessDialer
+		// destination checks, so enforce the UDP/443 rejection here as well.
+		if N.NetworkName(network) == N.NetworkUDP && h.xrayVisionRejectUDP443 && destination.Port == 443 {
+			return nil, errXrayVisionRejectUDP443
+		}
 		return h.multiplexDialer.DialContext(ctx, network, destination)
 	}
 }
@@ -140,6 +154,9 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 		return (*vlessDialer)(h).ListenPacket(ctx, destination)
 	} else {
 		h.logger.InfoContext(ctx, "outbound multiplex packet connection to ", destination)
+		if h.xrayVisionRejectUDP443 && destination.Port == 443 {
+			return nil, errXrayVisionRejectUDP443
+		}
 		return h.multiplexDialer.ListenPacket(ctx, destination)
 	}
 }
@@ -169,7 +186,7 @@ func (h *vlessDialer) DialContext(ctx context.Context, network string, destinati
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
 	if networkName == N.NetworkUDP && h.xrayVisionRejectUDP443 && destination.Port == 443 {
-		return nil, E.New("Xray Vision rejects UDP/443")
+		return nil, errXrayVisionRejectUDP443
 	}
 	if networkName == N.NetworkUDP && h.packetAddr && !h.useXUDP(destination) && destination.IsDomain() {
 		return nil, E.New("packetaddr: domain destination is not supported")
@@ -211,7 +228,7 @@ func (h *vlessDialer) DialContext(ctx context.Context, network string, destinati
 
 func (h *vlessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	if h.xrayVisionRejectUDP443 && destination.Port == 443 {
-		return nil, E.New("Xray Vision rejects UDP/443")
+		return nil, errXrayVisionRejectUDP443
 	}
 	h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	if h.packetAddr && !h.useXUDP(destination) && destination.IsDomain() {

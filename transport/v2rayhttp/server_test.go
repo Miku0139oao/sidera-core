@@ -24,16 +24,6 @@ func (h *httpTestHandler) NewConnectionEx(context.Context, net.Conn, M.Socksaddr
 	h.called.Store(true)
 }
 
-type httpSignalHandler struct {
-	called chan struct{}
-	once   sync.Once
-}
-
-func (h *httpSignalHandler) NewConnectionEx(_ context.Context, conn net.Conn, _ M.Socksaddr, _ M.Socksaddr, _ N.CloseHandlerFunc) {
-	h.once.Do(func() { close(h.called) })
-	conn.Close()
-}
-
 func TestHTTP1EarlyBodyTimeout(t *testing.T) {
 	handler := &httpTestHandler{}
 	server, err := NewServer(context.Background(), logger.NOP(), option.V2RayHTTPOptions{

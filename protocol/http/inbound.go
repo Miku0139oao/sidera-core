@@ -156,18 +156,29 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		conn = tlsConn
 	}
 	authenticator := h.userState.Load().authenticator
-	err := http.HandleConnectionEx(ctx, conn, std_bufio.NewReader(conn), authenticator, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), metadata.Source, onClose)
+	err := http.HandleConnectionEx(ctx, conn, std_bufio.NewReader(conn), authenticator, adapter.NewUpstreamHandler(
+		metadata,
+		func(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+			h.newUserConnection(ctx, conn, metadata, onClose, authenticator)
+		},
+		func(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+			h.streamUserPacketConnection(ctx, conn, metadata, onClose, authenticator)
+		},
+	), metadata.Source, onClose)
 	if err != nil {
-		N.CloseOnHandshakeFailure(conn, onClose, err)
+		conn.Close()
+		if onClose != nil {
+			onClose(err)
+		}
 		h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
 	}
 }
 
-func (h *Inbound) newUserConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+func (h *Inbound) newUserConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc, authenticator *auth.Authenticator) {
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
 	user, loaded := auth.UserFromContext[string](ctx)
-	if !loaded {
+	if authenticator == nil || !loaded {
 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 		h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 		return
@@ -177,11 +188,11 @@ func (h *Inbound) newUserConnection(ctx context.Context, conn net.Conn, metadata
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
-func (h *Inbound) streamUserPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+func (h *Inbound) streamUserPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc, authenticator *auth.Authenticator) {
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
 	user, loaded := auth.UserFromContext[string](ctx)
-	if !loaded {
+	if authenticator == nil || !loaded {
 		h.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
 		h.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 		return

@@ -97,6 +97,7 @@ type ConnectionOwner struct {
 	UserId              int32
 	UserName            string
 	ProcessPath         string
+	ProcessPaths        []string
 	AndroidPackageNames []string
 }
 

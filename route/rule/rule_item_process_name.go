@@ -26,10 +26,19 @@ func NewProcessItem(processNameList []string) *ProcessItem {
 }
 
 func (r *ProcessItem) Match(metadata *adapter.InboundContext) bool {
-	if metadata.ProcessInfo == nil || metadata.ProcessInfo.ProcessPath == "" {
+	if metadata.ProcessInfo == nil {
 		return false
 	}
-	return r.processMap[filepath.Base(metadata.ProcessInfo.ProcessPath)]
+	processPaths := metadata.ProcessInfo.ProcessPaths
+	if len(processPaths) == 0 && metadata.ProcessInfo.ProcessPath != "" {
+		processPaths = []string{metadata.ProcessInfo.ProcessPath}
+	}
+	for _, processPath := range processPaths {
+		if r.processMap[filepath.Base(processPath)] {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *ProcessItem) String() string {

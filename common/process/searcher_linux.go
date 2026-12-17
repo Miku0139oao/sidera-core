@@ -58,20 +58,19 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 	processInfo := &adapter.ConnectionOwner{
 		UserId: int32(uid),
 	}
-	processPath, err := s.processPathCache.findProcessPath(inode, uid)
+	processPaths, err := s.processPathCache.findProcessPaths(inode, uid)
 	if err != nil {
 		s.logger.DebugContext(ctx, "find process path: ", err)
 	} else {
-		processInfo.ProcessPath = processPath
+		processInfo.ProcessPaths = processPaths
+		if len(processPaths) > 0 {
+			processInfo.ProcessPath = processPaths[0]
+		}
 	}
 	return processInfo, nil
 }
 
-func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.AddrPort, destination netip.AddrPort) (inode, uid uint32, err error) {
-	family, protocol, err := socketDiagSettings(network, source)
-	if err != nil {
-		return 0, 0, err
-	}
+func (s *linuxSearcher) querySocketDiagFamily(family, protocol uint8, source netip.AddrPort, destination netip.AddrPort) (inode, uid uint32, err error) {
 	conn := s.diagConns[socketDiagConnIndex(family, protocol)]
 	if conn == nil {
 		return 0, 0, E.New("missing socket diag connection for family=", family, " protocol=", protocol)
@@ -85,5 +84,20 @@ func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.Addr
 			return 0, 0, err
 		}
 	}
-	return querySocketDiagOnce(family, protocol, source)
+	return dumpSocketDiag(family, protocol, source, destination)
+}
+
+// resolveSocketByNetlink looks the socket up in its own address family's
+// exact-match table first, then falls back to the port-filtered dump, which
+// retries the AF_INET6 table for plain IPv4 sources. That fallback already
+// finds dual-stack IPv6 sockets carrying v4-mapped addresses (for example from
+// Java or .NET), so no separate mapped-endpoint retry is needed here.
+func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.AddrPort, destination netip.AddrPort) (inode, uid uint32, err error) {
+	source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
+	destination = netip.AddrPortFrom(destination.Addr().Unmap(), destination.Port())
+	family, protocol, err := socketDiagSettings(network, source)
+	if err != nil {
+		return 0, 0, err
+	}
+	return s.querySocketDiagFamily(family, protocol, source, destination)
 }

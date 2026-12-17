@@ -55,6 +55,10 @@ func (s *Service) Start(stage adapter.StartStage) error {
 	}
 	if s.timerConfig.policyMode == policyModeNetworkExtension {
 		s.adaptiveTimer = newAdaptiveTimer(s.logger, s.network, s.timerConfig, nil)
+		// Start the timer here as well so notifyPressure keeps working under the
+		// Network Extension policy mode and stop() can make late callbacks a
+		// no-op after Close.
+		s.adaptiveTimer.start()
 		globalAccess.Lock()
 		isFirst := len(globalServices) == 0
 		globalServices = append(globalServices, s)

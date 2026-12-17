@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"github.com/sagernet/sing/common/buf"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/ws"
 )
 
@@ -87,6 +88,8 @@ func (w *Writer) writeHeader(header []byte, opCode ws.OpCode, dataLen int) error
 func (w *Writer) FrontHeadroom() int {
 	return ws.MaxHeaderSize
 }
+
+var _ N.FrontHeadroom = (*Writer)(nil)
 
 func websocketHeaderLen(dataLen int, masked bool) int {
 	headerLen := 2

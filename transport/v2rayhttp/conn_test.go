@@ -135,6 +135,7 @@ func (c *httpBlockingWriteConn) Write(p []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 }
+
 func (c *httpBlockingWriteConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
@@ -267,14 +268,12 @@ func TestHTTP1ConcurrentFirstWriteEmitsOneRequest(t *testing.T) {
 	start := make(chan struct{})
 	var group sync.WaitGroup
 	for _, payload := range [][]byte{[]byte("first"), []byte("second")} {
-		group.Add(1)
-		go func() {
-			defer group.Done()
+		group.Go(func() {
 			<-start
 			if n, err := conn.Write(payload); err != nil || n != len(payload) {
 				t.Errorf("Write(%q) = %d, %v", payload, n, err)
 			}
-		}()
+		})
 	}
 	close(start)
 	group.Wait()

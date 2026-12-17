@@ -10,7 +10,9 @@ import (
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/common/tls"
+	C "github.com/Miku0139oao/sidera-core/constant"
 	"github.com/Miku0139oao/sidera-core/option"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -20,6 +22,10 @@ import (
 )
 
 var _ adapter.V2RayClientTransport = (*Client)(nil)
+
+// handshakeTimeout bounds the http-upgrade handshake after the TCP connection
+// is established. It is a variable so tests can shorten it.
+var handshakeTimeout = C.TCPTimeout
 
 type Client struct {
 	dialer     N.Dialer
@@ -82,6 +88,8 @@ func (c *Client) DialContext(ctx context.Context) (result net.Conn, resultErr er
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
 	rawConn := conn
 	cancellationDone := make(chan struct{})
 	stopCancellation := context.AfterFunc(ctx, func() {
@@ -91,11 +99,9 @@ func (c *Client) DialContext(ctx context.Context) (result net.Conn, resultErr er
 	defer func() {
 		if !stopCancellation() {
 			<-cancellationDone
-			if resultErr == nil {
-				result.Close()
-				result = nil
-				resultErr = context.Cause(ctx)
-			}
+			common.Close(result)
+			result = nil
+			resultErr = context.Cause(ctx)
 		}
 	}()
 	request := &http.Request{

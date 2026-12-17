@@ -223,6 +223,7 @@ type Service struct {
 	userManager      *UserManager
 	accessMutex      sync.RWMutex
 	usageTracker     *AggregatedUsage
+	usageLoaded      bool
 	refreshCtx       context.Context
 	refreshCancel    context.CancelFunc
 	refreshGroup     singleflight.Group
@@ -327,7 +328,13 @@ func (s *Service) Start(stage adapter.StartStage) error {
 	if s.usageTracker != nil {
 		err = s.usageTracker.Load()
 		if err != nil {
-			s.logger.Warn("load usage statistics: ", err)
+			s.logger.Error("load usage statistics: ", err, ", usage tracking and saving disabled")
+			s.usageTracker = nil
+		} else {
+			// Arm saving only after the existing history was loaded successfully,
+			// so instances closed before Load (validation-only boxes, failed
+			// starts) never overwrite the usages file with an empty history.
+			s.usageLoaded = true
 		}
 	}
 
@@ -348,7 +355,7 @@ func (s *Service) Start(stage adapter.StartStage) error {
 		return err
 	}
 
-	if s.usageTracker != nil {
+	if s.usageTracker != nil && s.usageLoaded {
 		s.usageTracker.startSaveWorker()
 	}
 
@@ -805,10 +812,13 @@ func (s *Service) Close() error {
 		session.Close()
 	}
 	s.webSocketGroup.Wait()
+	// Cancel the in-flight refresh before tearing down the client and the
+	// listener: closing them first turns the cancellation into a transport
+	// error, so waiters would observe net.ErrClosed instead of context.Canceled.
 	s.refreshWG.Wait()
 
 	s.httpClient.CloseIdleConnections()
-	if s.usageTracker != nil {
+	if s.usageTracker != nil && s.usageLoaded {
 		saveErr := s.usageTracker.closeAndSave()
 		if saveErr != nil {
 			s.logger.Error("save usage statistics: ", saveErr)

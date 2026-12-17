@@ -3,6 +3,7 @@ package rule
 import (
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -57,12 +58,18 @@ type countingRuleSet struct {
 	refs atomic.Int32
 }
 
-func (s *countingRuleSet) Name() string                                                  { return s.name }
+func (s *countingRuleSet) Name() string { return s.name }
+
 func (s *countingRuleSet) StartContext(context.Context, *adapter.HTTPStartContext) error { return nil }
-func (s *countingRuleSet) PostStart() error                                              { return nil }
-func (s *countingRuleSet) Metadata() adapter.RuleSetMetadata                             { return adapter.RuleSetMetadata{} }
-func (s *countingRuleSet) ExtractIPSet() []*netipx.IPSet                                 { return nil }
-func (s *countingRuleSet) IncRef()                                                       { s.refs.Add(1) }
+
+func (s *countingRuleSet) PostStart() error { return nil }
+
+func (s *countingRuleSet) Metadata() adapter.RuleSetMetadata { return adapter.RuleSetMetadata{} }
+
+func (s *countingRuleSet) ExtractIPSet() []*netipx.IPSet { return nil }
+
+func (s *countingRuleSet) IncRef() { s.refs.Add(1) }
+
 func (s *countingRuleSet) DecRef() {
 	if s.refs.Add(-1) < 0 {
 		panic("rule-set: negative refs")
@@ -74,9 +81,12 @@ func (s *countingRuleSet) RegisterCallback(adapter.RuleSetUpdateCallback) *list.
 }
 func (s *countingRuleSet) UnregisterCallback(*list.Element[adapter.RuleSetUpdateCallback]) {}
 func (s *countingRuleSet) Close() error                                                    { return nil }
-func (s *countingRuleSet) Match(*adapter.InboundContext) bool                              { return true }
-func (s *countingRuleSet) String() string                                                  { return s.name }
-func (s *countingRuleSet) RefCount() int32                                                 { return s.refs.Load() }
+
+func (s *countingRuleSet) Match(*adapter.InboundContext) bool { return true }
+
+func (s *countingRuleSet) String() string { return s.name }
+
+func (s *countingRuleSet) RefCount() int32 { return s.refs.Load() }
 
 func TestRuleSetItemCloseReleasesRefs(t *testing.T) {
 	t.Parallel()
@@ -136,4 +146,34 @@ func TestRuleSetItemRestartKeepsBalancedRefs(t *testing.T) {
 
 	require.NoError(t, item.Close())
 	require.Zero(t, firstSet.RefCount())
+}
+
+func TestRuleSetItemMatchWithConcurrentClose(t *testing.T) {
+	t.Parallel()
+	firstSet := &countingRuleSet{name: "first"}
+	item := NewRuleSetItem(&ruleSetItemTestRouter{
+		ruleSets: map[string]adapter.RuleSet{"first": firstSet},
+	}, []string{"first"}, false, false)
+	require.NoError(t, item.Start())
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 4 {
+		wg.Go(func() {
+			metadata := &adapter.InboundContext{}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				item.Match(metadata)
+				item.ContainsDestinationIPCIDRRule()
+			}
+		})
+	}
+	require.NoError(t, item.Close())
+	require.NoError(t, item.Close())
+	require.Zero(t, firstSet.RefCount())
+	close(stop)
+	wg.Wait()
 }

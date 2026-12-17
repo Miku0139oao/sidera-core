@@ -4,13 +4,13 @@ import (
 	"context"
 	"net"
 	"os"
-	"time"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/adapter/outbound"
 	C "github.com/Miku0139oao/sidera-core/constant"
 	"github.com/Miku0139oao/sidera-core/log"
 	"github.com/Miku0139oao/sidera-core/option"
+	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -44,20 +44,31 @@ func (d *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 func (d *Outbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	metadata.Destination = M.Socksaddr{}
-	for {
-		conn.SetReadDeadline(time.Now().Add(C.DNSTimeout))
-		err := HandleStreamDNSRequest(ctx, d.router, conn, metadata)
-		if err != nil {
-			conn.Close()
-			if onClose != nil {
-				onClose(err)
-			}
-			return
-		}
+	err := N.ReportConnHandshakeSuccess(conn, conn)
+	if err != nil {
+		err = E.Cause(err, "report handshake success")
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		d.logger.ErrorContext(ctx, err)
+		return
+	}
+	err = NewDNSConnection(ctx, d.router, conn, metadata)
+	conn.Close()
+	if onClose != nil {
+		onClose(err)
 	}
 }
 
 func (d *Outbound) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	NewDNSPacketConnection(ctx, d.router, conn, nil, metadata)
+	err := N.ReportPacketConnHandshakeSuccess(conn, nil)
+	if err != nil {
+		err = E.Cause(err, "report handshake success")
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		d.logger.ErrorContext(ctx, err)
+		return
+	}
+	err = NewDNSPacketConnection(ctx, d.router, conn, nil, metadata)
+	conn.Close()
+	if onClose != nil {
+		onClose(err)
+	}
 }

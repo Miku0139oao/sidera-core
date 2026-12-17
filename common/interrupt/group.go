@@ -5,6 +5,8 @@ import (
 	"net"
 	"sync"
 
+	"github.com/sagernet/sing/common/bufio"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/x/list"
 )
 
@@ -30,10 +32,25 @@ func (g *Group) NewConn(conn net.Conn, isExternal bool) net.Conn {
 }
 
 func (g *Group) NewPacketConn(conn net.PacketConn, isExternal bool) net.PacketConn {
+	return g.registerPacketConn(conn, isExternal)
+}
+
+// WrapPacketConn registers conn with the group and returns a tracked wrapper
+// implementing N.PacketConn. Connections that do not implement net.PacketConn
+// are adapted with bufio.NewNetPacketConn.
+func (g *Group) WrapPacketConn(conn N.PacketConn, isExternal bool) N.PacketConn {
+	netPacketConn, loaded := conn.(net.PacketConn)
+	if !loaded {
+		netPacketConn = bufio.NewNetPacketConn(conn)
+	}
+	return g.registerPacketConn(netPacketConn, isExternal)
+}
+
+func (g *Group) registerPacketConn(conn net.PacketConn, isExternal bool) *PacketConn {
 	g.access.Lock()
 	defer g.access.Unlock()
 	item := g.connections.PushBack(&groupConnItem{conn, isExternal})
-	return &PacketConn{PacketConn: conn, group: g, element: item}
+	return newPacketConn(g, conn, item)
 }
 
 func (g *Group) Interrupt(interruptExternalConnections bool) {

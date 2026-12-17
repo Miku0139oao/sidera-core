@@ -3,6 +3,7 @@ package group
 import (
 	"context"
 	"net"
+	"slices"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/adapter/outbound"
@@ -60,6 +61,11 @@ func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	if len(outbound.tags) == 0 {
 		return nil, E.New("missing tags")
+	}
+	for i, tag := range outbound.tags {
+		if slices.Contains(outbound.tags[:i], tag) {
+			return nil, E.New("duplicate tag: ", tag)
+		}
 	}
 	return outbound, nil
 }
@@ -164,9 +170,13 @@ func (s *Selector) NewConnection(ctx context.Context, conn net.Conn, metadata ad
 	ctx = interrupt.ContextWithIsExternalConnection(ctx)
 	selected := s.selected.Load()
 	if outboundHandler, isHandler := selected.(adapter.ConnectionHandler); isHandler {
+		// Handler members dial their own outbound connections, so track the
+		// inbound connection with the outer group to keep interrupt_exist_connections
+		// working for flows forwarded to nested groups and handler outbounds.
+		conn = s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx))
 		outboundHandler.NewConnection(ctx, conn, metadata, onClose)
 	} else {
-		s.connection.NewConnection(ctx, selected, conn, metadata, onClose)
+		s.connection.NewConnection(ctx, s, conn, metadata, onClose)
 	}
 }
 
@@ -174,9 +184,12 @@ func (s *Selector) NewPacketConnection(ctx context.Context, conn N.PacketConn, m
 	ctx = interrupt.ContextWithIsExternalConnection(ctx)
 	selected := s.selected.Load()
 	if outboundHandler, isHandler := selected.(adapter.PacketConnectionHandler); isHandler {
+		// See NewConnection: track the inbound packet connection so switching
+		// away from this selector interrupts flows handled by nested groups.
+		conn = s.interruptGroup.WrapPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx))
 		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)
 	} else {
-		s.connection.NewPacketConnection(ctx, selected, conn, metadata, onClose)
+		s.connection.NewPacketConnection(ctx, s, conn, metadata, onClose)
 	}
 }
 

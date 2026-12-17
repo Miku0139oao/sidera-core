@@ -48,6 +48,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 
+	// sing-shadowtls closes the connection as soon as TLSHandshake returns an
+	// error, which aborts the asynchronous REALITY decoy fallback. REALITY is
+	// not a supported TLS mode for shadowtls; other callers that own the
+	// connection (common/tls dialer, httpclient) preserve the fallback.
 	var tlsHandshakeFunc shadowtls.TLSHandshakeFunc
 	switch options.Version {
 	case 1, 2:
@@ -65,7 +69,16 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			if err != nil {
 				return nil, err
 			}
-			tlsHandshakeFunc = shadowtls.DefaultTLSHandshakeFunc(options.Password, stdTLSConfig)
+			defaultHandshakeFunc := shadowtls.DefaultTLSHandshakeFunc(options.Password, stdTLSConfig)
+			handshakeTimeout := tlsConfig.HandshakeTimeout()
+			tlsHandshakeFunc = func(ctx context.Context, conn net.Conn, sessionIDGenerator shadowtls.TLSSessionIDGeneratorFunc) error {
+				if handshakeTimeout > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
+					defer cancel()
+				}
+				return defaultHandshakeFunc(ctx, conn, sessionIDGenerator)
+			}
 		}
 	}
 	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())

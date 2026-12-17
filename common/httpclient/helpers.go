@@ -31,7 +31,9 @@ func dialTLS(ctx context.Context, rawDialer N.Dialer, baseTLSConfig tls.Config, 
 	}
 	tlsConn, err := tls.ClientHandshake(ctx, conn, tlsConfig)
 	if err != nil {
-		conn.Close()
+		if !tls.IsRealityVerificationFailed(err) {
+			conn.Close()
+		}
 		return nil, err
 	}
 	if expectProto != "" && tlsConn.ConnectionState().NegotiatedProtocol != expectProto {

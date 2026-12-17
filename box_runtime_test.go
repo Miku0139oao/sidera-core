@@ -393,6 +393,7 @@ func (o *reentrantCloseTestOutbound) Dependencies() []string { return nil }
 func (o *reentrantCloseTestOutbound) Start(adapter.StartStage) error {
 	return nil
 }
+
 func (o *reentrantCloseTestOutbound) Close() error {
 	result := make(chan error, 1)
 	go func() { result <- o.instance.Close() }()

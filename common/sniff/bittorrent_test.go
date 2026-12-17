@@ -3,7 +3,9 @@ package sniff_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
+	"os"
 	"testing"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
@@ -107,4 +109,41 @@ func TestSniffNotUTP(t *testing.T) {
 		err = sniff.UTP(context.TODO(), &metadata, pkt)
 		require.Error(t, err)
 	}
+}
+
+func TestSniffUTPWireGuardHandshake(t *testing.T) {
+	t.Parallel()
+	newPacket := func(size int, messageType uint32) []byte {
+		packet := make([]byte, size)
+		binary.LittleEndian.PutUint32(packet, messageType)
+		return packet
+	}
+	rejectedPackets := map[string][]byte{
+		"initiation":        newPacket(148, 1),
+		"hybrid initiation": newPacket(1348, 1),
+		"hybrid retry":      newPacket(1348, 1|1<<31),
+	}
+	for name, packet := range rejectedPackets {
+		var metadata adapter.InboundContext
+		err := sniff.UTP(context.TODO(), &metadata, packet)
+		require.ErrorIs(t, err, os.ErrInvalid, name)
+		require.Empty(t, metadata.Protocol, name)
+	}
+	t.Run("length and type gate", func(t *testing.T) {
+		// Valid uTP headers: 0x11 is ST_STATE with version 1 and packet[1] = 0
+		// selects no extensions. The WireGuard handshake sizes must still pass
+		// when the little-endian message type is not an initiation.
+		for _, packet := range [][]byte{
+			newPacket(148+1, 1),
+			newPacket(148-1, 1),
+			newPacket(148, 0x11),
+			newPacket(1348, 0x11),
+		} {
+			var metadata adapter.InboundContext
+			err := sniff.UTP(context.TODO(), &metadata, packet)
+			require.NoError(t, err)
+			require.Equal(t, C.ProtocolBitTorrent, metadata.Protocol)
+		}
+	})
+	require.ErrorIs(t, sniff.UTP(context.TODO(), &adapter.InboundContext{}, newPacket(148, 1)), os.ErrInvalid)
 }

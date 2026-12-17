@@ -18,7 +18,7 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-func startDebugHTTPServer(options option.DebugOptions) (*http.Server, error) {
+func startDebugHTTPServer(logger log.Logger, options option.DebugOptions) (*http.Server, error) {
 	if options.Listen == "" {
 		return nil, nil
 	}
@@ -66,11 +66,13 @@ func startDebugHTTPServer(options option.DebugOptions) (*http.Server, error) {
 	if err != nil {
 		return nil, E.Cause(err, "listen debug HTTP server")
 	}
-	go func() {
-		err := server.Serve(listener)
-		if err != nil && !E.IsClosed(err) {
-			log.Error(E.Cause(err, "serve debug HTTP server"))
-		}
-	}()
+	go serveDebugHTTP(server, listener, logger)
 	return server, nil
+}
+
+func serveDebugHTTP(server *http.Server, listener net.Listener, logger log.Logger) {
+	err := server.Serve(listener)
+	if err != nil && !E.IsClosed(err) {
+		logger.Error(E.Cause(err, "serve debug HTTP server"))
+	}
 }

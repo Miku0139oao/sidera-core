@@ -145,7 +145,7 @@ literal_low_memory_build() {
   [[ ! -e dist/sidera-low-memory ]] || existed=1
   [[ $existed -eq 0 ]] || fail "dist/sidera-low-memory already exists"
   mkdir -p dist
-  GOTOOLCHAIN=go1.26.5 CGO_ENABLED=0 go build -trimpath \
+  GOTOOLCHAIN=go1.27.3 CGO_ENABLED=0 go build -trimpath \
     -tags "$(cat release/LOW_MEMORY_BUILD_TAGS)" \
     -ldflags "$(cat release/LDFLAGS)" \
     -o dist/sidera-low-memory ./cmd/sidera
@@ -196,7 +196,7 @@ generated_drift() {
   CGO_ENABLED=0 go run -mod=readonly -tags "$tags" -ldflags "$ldflags" \
     ./cmd/sidera schema -o docs/schema.json
   CGO_ENABLED=0 go run -mod=readonly \
-    -tags "$tags,generate,generate_completions" -ldflags "$ldflags" ./cmd/sidera
+    -tags "$tags,generate_completions" -ldflags "$ldflags" ./cmd/sidera
 
   git diff --exit-code -- docs/schema.json release/completions || status=$?
   for file in docs/schema.json release/completions/sidera.bash \

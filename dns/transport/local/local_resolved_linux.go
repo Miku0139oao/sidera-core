@@ -50,12 +50,23 @@ func isSystemdResolvedManaged() bool {
 	return false
 }
 
+// resolvedSystemBus is the subset of *dbus.Conn used by the resolver. It is an
+// interface so Start's cleanup path can be tested without a live system bus.
+type resolvedSystemBus interface {
+	AddMatchSignal(options ...dbus.MatchOption) error
+	Signal(ch chan<- *dbus.Signal)
+	Object(dest string, path dbus.ObjectPath) dbus.BusObject
+	Close() error
+}
+
+var _ resolvedSystemBus = (*dbus.Conn)(nil)
+
 type DBusResolvedResolver struct {
 	ctx               context.Context
 	logger            logger.ContextLogger
 	interfaceMonitor  tun.DefaultInterfaceMonitor
 	interfaceCallback *list.Element[tun.DefaultInterfaceUpdateCallback]
-	systemBus         *dbus.Conn
+	systemBus         resolvedSystemBus
 	savedServerSet    atomic.Pointer[resolvedServerSet]
 	closeOnce         sync.Once
 }
@@ -80,7 +91,7 @@ func NewResolvedResolver(ctx context.Context, logger logger.ContextLogger) (Reso
 	if interfaceMonitor == nil {
 		return nil, os.ErrInvalid
 	}
-	systemBus, err := dbus.SystemBus()
+	systemBus, err := dbus.ConnectSystemBus()
 	if err != nil {
 		return nil, err
 	}
@@ -93,27 +104,32 @@ func NewResolvedResolver(ctx context.Context, logger logger.ContextLogger) (Reso
 }
 
 func (t *DBusResolvedResolver) Start() error {
-	t.updateStatus()
 	t.interfaceCallback = t.interfaceMonitor.RegisterCallback(t.updateDefaultInterface)
-	err := t.systemBus.BusObject().AddMatchSignal(
-		"org.freedesktop.DBus",
-		"NameOwnerChanged",
+	err := t.systemBus.AddMatchSignal(
 		dbus.WithMatchSender("org.freedesktop.DBus"),
+		dbus.WithMatchInterface("org.freedesktop.DBus"),
+		dbus.WithMatchMember("NameOwnerChanged"),
 		dbus.WithMatchArg(0, "org.freedesktop.resolve1"),
-	).Err
+	)
 	if err != nil {
+		// Close unregisters the interface callback and the private bus connection.
+		_ = t.Close()
 		return E.Cause(err, "configure resolved restart listener")
 	}
-	err = t.systemBus.BusObject().AddMatchSignal(
-		"org.freedesktop.DBus.Properties",
-		"PropertiesChanged",
+	err = t.systemBus.AddMatchSignal(
 		dbus.WithMatchSender("org.freedesktop.resolve1"),
+		dbus.WithMatchInterface("org.freedesktop.DBus.Properties"),
+		dbus.WithMatchMember("PropertiesChanged"),
 		dbus.WithMatchArg(0, "org.freedesktop.resolve1.Manager"),
-	).Err
+	)
 	if err != nil {
+		_ = t.Close()
 		return E.Cause(err, "configure resolved properties listener")
 	}
-	go t.loopUpdateStatus()
+	signalChan := make(chan *dbus.Signal, 1)
+	t.systemBus.Signal(signalChan)
+	go t.loopUpdateStatus(signalChan)
+	t.updateStatus()
 	return nil
 }
 
@@ -217,9 +233,7 @@ func (t *DBusResolvedResolver) exchangeServerSetAsync(ctx context.Context, messa
 	dnsTransport.ExchangeSequential(ctx, serverExchangers, nil, callback)
 }
 
-func (t *DBusResolvedResolver) loopUpdateStatus() {
-	signalChan := make(chan *dbus.Signal, 1)
-	t.systemBus.Signal(signalChan)
+func (t *DBusResolvedResolver) loopUpdateStatus(signalChan <-chan *dbus.Signal) {
 	for signal := range signalChan {
 		switch signal.Name {
 		case "org.freedesktop.DBus.NameOwnerChanged":
@@ -289,7 +303,7 @@ func (t *DBusResolvedResolver) checkResolved(ctx context.Context) (*resolvedServ
 	if defaultInterface == nil {
 		return nil, E.New("missing default interface")
 	}
-	call := dbusObject.(*dbus.Object).CallWithContext(
+	call := dbusObject.CallWithContext(
 		ctx,
 		"org.freedesktop.resolve1.Manager.GetLink",
 		0,

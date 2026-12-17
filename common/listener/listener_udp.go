@@ -10,7 +10,6 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/common/redir"
 	"github.com/sagernet/sing/common/buf"
 	sBufio "github.com/sagernet/sing/common/bufio"
@@ -18,7 +17,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/service"
 )
 
 const udpOutputBatchSize = 128
@@ -29,8 +27,12 @@ func (l *Listener) ListenUDP() (net.PacketConn, error) {
 
 func (l *Listener) ListenUDPWithConfig(listenConfig net.ListenConfig) (net.PacketConn, error) {
 	bindAddr := M.SocksaddrFrom(l.listenOptions.Listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1})), l.listenOptions.ListenPort)
+	listenConfig.Control = control.Append(listenConfig.Control, control.UDPSocketBuffer(UDPSocketBufferSize()))
+	var followInterface func(conn syscall.Conn)
 	if l.listenOptions.BindInterface != "" {
-		listenConfig.Control = control.Append(listenConfig.Control, control.BindToInterface(service.FromContext[adapter.NetworkManager](l.ctx).InterfaceFinder(), l.listenOptions.BindInterface, -1))
+		var bindFunc control.Func
+		bindFunc, followInterface = l.followBindInterface()
+		listenConfig.Control = control.Append(listenConfig.Control, bindFunc)
 	}
 	if l.listenOptions.RoutingMark != 0 {
 		listenConfig.Control = control.Append(listenConfig.Control, control.RoutingMark(uint32(l.listenOptions.RoutingMark)))
@@ -62,6 +64,9 @@ func (l *Listener) ListenUDPWithConfig(listenConfig net.ListenConfig) (net.Packe
 	}
 	l.udpConn = udpConn.(*net.UDPConn)
 	l.udpAddr = bindAddr
+	if followInterface != nil {
+		followInterface(l.udpConn)
+	}
 	l.logger.Info("udp server started at ", udpConn.LocalAddr())
 	return udpConn, err
 }
@@ -69,7 +74,7 @@ func (l *Listener) ListenUDPWithConfig(listenConfig net.ListenConfig) (net.Packe
 func (l *Listener) DialContext(dialer net.Dialer, ctx context.Context, network string, address string) (net.Conn, error) {
 	return ListenNetworkNamespace[net.Conn](l.ctx, l.listenOptions.NetNs, func() (net.Conn, error) {
 		if l.listenOptions.BindInterface != "" {
-			dialer.Control = control.Append(dialer.Control, control.BindToInterface(service.FromContext[adapter.NetworkManager](l.ctx).InterfaceFinder(), l.listenOptions.BindInterface, -1))
+			dialer.Control = control.Append(dialer.Control, l.bindInterfaceFunc())
 		}
 		if l.listenOptions.RoutingMark != 0 {
 			dialer.Control = control.Append(dialer.Control, control.RoutingMark(uint32(l.listenOptions.RoutingMark)))
@@ -83,8 +88,9 @@ func (l *Listener) DialContext(dialer net.Dialer, ctx context.Context, network s
 
 func (l *Listener) ListenPacket(listenConfig net.ListenConfig, ctx context.Context, network string, address string) (net.PacketConn, error) {
 	return ListenNetworkNamespace[net.PacketConn](l.ctx, l.listenOptions.NetNs, func() (net.PacketConn, error) {
+		listenConfig.Control = control.Append(listenConfig.Control, control.UDPSocketBuffer(UDPSocketBufferSize()))
 		if l.listenOptions.BindInterface != "" {
-			listenConfig.Control = control.Append(listenConfig.Control, control.BindToInterface(service.FromContext[adapter.NetworkManager](l.ctx).InterfaceFinder(), l.listenOptions.BindInterface, -1))
+			listenConfig.Control = control.Append(listenConfig.Control, l.bindInterfaceFunc())
 		}
 		if l.listenOptions.RoutingMark != 0 {
 			listenConfig.Control = control.Append(listenConfig.Control, control.RoutingMark(uint32(l.listenOptions.RoutingMark)))
@@ -230,13 +236,32 @@ func (l *Listener) loopUDPOut() {
 		packets = packets[:0]
 		buffers = buffers[:0]
 		destinations = destinations[:0]
-		if err != nil {
-			if l.shutdown.Load() && E.IsClosed(err) {
-				return
-			}
-			l.logger.Error("udp listener write back: ", err)
+		if l.handleUDPWriteError(err) {
+			return
 		}
 	}
+}
+
+// isPacketTooBig reports the send error returned when a single datagram does
+// not fit the route MTU or the socket send buffer. Such a packet only affects
+// itself and must not tear down the shared write-back loop.
+func isPacketTooBig(err error) bool {
+	if runtime.GOOS == "windows" {
+		return errors.Is(err, syscall.Errno(10040))
+	}
+	return errors.Is(err, syscall.EMSGSIZE)
+}
+
+// handleUDPWriteError reports whether the write-back loop must stop.
+func (l *Listener) handleUDPWriteError(err error) bool {
+	if err == nil || isPacketTooBig(err) {
+		return false
+	}
+	if l.shutdown.Load() && E.IsClosed(err) {
+		return true
+	}
+	l.logger.Error("udp listener write back: ", err)
+	return false
 }
 
 func (l *Listener) releasePacketOutbound() {

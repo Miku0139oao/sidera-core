@@ -5,11 +5,15 @@ package tls
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"errors"
 	"net"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Miku0139oao/sidera-core/option"
+	"github.com/sagernet/sing/common/json/badoption"
 
 	utls "github.com/metacubex/utls"
 	"github.com/stretchr/testify/require"
@@ -109,4 +113,89 @@ func assertRealityPeerClosed(t *testing.T, conn net.Conn) {
 	if _, err := conn.Read(make([]byte, 1)); err == nil {
 		t.Fatal("peer remained readable after handshake cancellation")
 	}
+}
+
+func TestNewRealityServerRejectsClientAuthenticationOptions(t *testing.T) {
+	newOptions := func() option.InboundTLSOptions {
+		return option.InboundTLSOptions{
+			Enabled: true,
+			Reality: &option.InboundRealityOptions{},
+		}
+	}
+	tests := []struct {
+		name    string
+		apply   func(options *option.InboundTLSOptions)
+		message string
+	}{
+		{
+			name: "client_authentication",
+			apply: func(options *option.InboundTLSOptions) {
+				options.ClientAuthentication = option.ClientAuthType(tls.RequestClientCert)
+			},
+			message: "client authentication is unavailable in reality",
+		},
+		{
+			name: "client_certificate",
+			apply: func(options *option.InboundTLSOptions) {
+				options.ClientCertificate = badoption.Listable[string]{"client"}
+			},
+			message: "client authentication is unavailable in reality",
+		},
+		{
+			name: "client_certificate_path",
+			apply: func(options *option.InboundTLSOptions) {
+				options.ClientCertificatePath = badoption.Listable[string]{"client.pem"}
+			},
+			message: "client authentication is unavailable in reality",
+		},
+		{
+			name: "client_certificate_public_key_sha256",
+			apply: func(options *option.InboundTLSOptions) {
+				options.ClientCertificatePublicKeySHA256 = badoption.Listable[[]byte]{[]byte{1}}
+			},
+			message: "client authentication is unavailable in reality",
+		},
+		{
+			name: "certificate",
+			apply: func(options *option.InboundTLSOptions) {
+				options.Certificate = badoption.Listable[string]{"certificate"}
+			},
+			message: "certificate is unavailable in reality",
+		},
+		{
+			name: "certificate_path",
+			apply: func(options *option.InboundTLSOptions) {
+				options.CertificatePath = "certificate.pem"
+			},
+			message: "certificate is unavailable in reality",
+		},
+		{
+			name: "key",
+			apply: func(options *option.InboundTLSOptions) {
+				options.Key = badoption.Listable[string]{"key"}
+			},
+			message: "key is unavailable in reality",
+		},
+		{
+			name: "key_path",
+			apply: func(options *option.InboundTLSOptions) {
+				options.KeyPath = "key.pem"
+			},
+			message: "key is unavailable in reality",
+		},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			options := newOptions()
+			testCase.apply(&options)
+			_, err := NewRealityServer(context.Background(), nil, options)
+			require.ErrorContains(t, err, testCase.message)
+		})
+	}
+	t.Run("no client authentication", func(t *testing.T) {
+		_, err := NewRealityServer(context.Background(), nil, newOptions())
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "client authentication is unavailable in reality")
+		require.Contains(t, err.Error(), "invalid private key")
+	})
 }

@@ -207,6 +207,7 @@ func (r *echTestDNSRouter) Lookup(context.Context, string, adapter.DNSQueryOptio
 }
 func (r *echTestDNSRouter) ClearCache()                                    {}
 func (r *echTestDNSRouter) LookupReverseMapping(netip.Addr) (string, bool) { return "", false }
+func (r *echTestDNSRouter) LookupECHPublicName(string) string              { return "" }
 func (r *echTestDNSRouter) ResetNetwork()                                  {}
 
 func TestECHClientConfigPreservesSessionIDGenerator(t *testing.T) {
@@ -337,6 +338,7 @@ func (c *echSessionIDTestConfig) ECHConfigList() []byte             { return c.e
 func (c *echSessionIDTestConfig) SetECHConfigList(config []byte) {
 	c.echConfig = append(c.echConfig[:0], config...)
 }
+
 func (c *echSessionIDTestConfig) Clone() Config {
 	cloned := *c
 	cloned.echConfig = append([]byte(nil), c.echConfig...)

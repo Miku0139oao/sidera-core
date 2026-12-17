@@ -349,7 +349,9 @@ func (s *ECHClientConfig) fetchECHConfigList(ctx context.Context, queryServerNam
 	}
 	// Never hold s.access across this call: it may block for the DNS round
 	// trip and may even dial back through this same TLS config.
-	response, err := s.dnsRouter.Exchange(ctx, message, adapter.DNSQueryOptions{})
+	// Match upstream's NewDNSQueryOptions: this internal fetch must not
+	// populate DNS reverse mapping or ECH public name caches.
+	response, err := s.dnsRouter.Exchange(ctx, message, adapter.DNSQueryOptions{DisableReverseMapping: true})
 	if err != nil {
 		return nil, E.Cause(err, "fetch ECH config list")
 	}

@@ -436,7 +436,7 @@ func New(options Options) (result *Box, resultErr error) {
 			return nil, E.Cause(err, "initialize certificate provider[", i, "]")
 		}
 	}
-	outboundManager.Initialize(func() (adapter.Outbound, error) {
+	err = outboundManager.Initialize(func() (adapter.Outbound, error) {
 		return direct.NewOutbound(
 			ctx,
 			router,
@@ -445,6 +445,9 @@ func New(options Options) (result *Box, resultErr error) {
 			option.DirectOutboundOptions{},
 		)
 	})
+	if err != nil {
+		return nil, E.Cause(err, "initialize outbound manager")
+	}
 	dnsTransportManager.Initialize(func() (adapter.DNSTransport, error) {
 		return dnsTransportRegistry.CreateDNSTransport(
 			ctx,
@@ -513,6 +516,10 @@ func New(options Options) (result *Box, resultErr error) {
 		})
 		timeService.TimeService = ntpService
 		instance.internalService = append(instance.internalService, adapter.NewLifecycleService(ntpService, "ntp service"))
+	}
+	err = router.ValidateRuleActions()
+	if err != nil {
+		return nil, E.Cause(err, "initialize router")
 	}
 	constructionComplete = true
 	return instance, nil
@@ -601,7 +608,7 @@ func (s *Box) preStart() error {
 		return E.Cause(err, "start logger")
 	}
 	applyDebugOptions(s.debugOptions)
-	s.debugHTTPServer, err = startDebugHTTPServer(s.debugOptions)
+	s.debugHTTPServer, err = startDebugHTTPServer(s.logger, s.debugOptions)
 	if err != nil {
 		return err
 	}

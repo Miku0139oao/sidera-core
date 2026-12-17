@@ -38,6 +38,7 @@ func (s *tunLifecycleRuleSet) Name() string { return s.name }
 func (s *tunLifecycleRuleSet) StartContext(context.Context, *adapter.HTTPStartContext) error {
 	return nil
 }
+
 func (s *tunLifecycleRuleSet) Metadata() adapter.RuleSetMetadata { return adapter.RuleSetMetadata{} }
 func (s *tunLifecycleRuleSet) ExtractIPSet() []*netipx.IPSet     { return s.ipSets }
 func (s *tunLifecycleRuleSet) IncRef()                           { s.refs.Add(1) }
@@ -84,8 +85,9 @@ type tunLifecycleAutoRedirect struct {
 
 func (r *tunLifecycleAutoRedirect) Start() error { r.started.Add(1); return nil }
 func (r *tunLifecycleAutoRedirect) Close() error { r.closed.Add(1); return nil }
-func (r *tunLifecycleAutoRedirect) UpdateRouteAddressSet() {
+func (r *tunLifecycleAutoRedirect) UpdateRouteAddressSet() error {
 	r.updates.Add(1)
+	return nil
 }
 
 type tunLifecycleInterface struct {
@@ -119,11 +121,9 @@ func TestTUNCloseBalancesRuleSetRefsAndCallbacks(t *testing.T) {
 	require.Len(t, inbound.routeExcludeAddressSet, 1)
 
 	var callbacks sync.WaitGroup
-	callbacks.Add(1)
-	go func() {
-		defer callbacks.Done()
+	callbacks.Go(func() {
 		routeSet.fire()
-	}()
+	})
 	require.NoError(t, inbound.Close())
 	callbacks.Wait()
 	require.NoError(t, inbound.Close())

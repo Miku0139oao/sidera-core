@@ -2,7 +2,7 @@ NAME = sidera
 COMMIT = $(shell git rev-parse --short HEAD)
 TAGS ?= $(shell cat release/DEFAULT_BUILD_TAGS_OTHERS)
 LOW_MEMORY_TAGS ?= $(shell cat release/LOW_MEMORY_BUILD_TAGS)
-GOTOOLCHAIN ?= go1.26.5
+GOTOOLCHAIN ?= go1.27.3
 GOLANGCI_LINT_VERSION ?= v2.12.2
 PROTOC_GEN_GO_VERSION ?= v1.36.11
 PROTOC_GEN_GO_GRPC_VERSION ?= v1.5.1
@@ -43,7 +43,7 @@ ci_release_gate:
 	bash script/ci-release-gate.sh all
 
 generate_completions:
-	go run -v --tags "$(TAGS),generate,generate_completions" $(MAIN)
+	go run -v -ldflags "$(LDFLAGS_SHARED)" --tags "$(TAGS),generate_completions" $(MAIN)
 
 schema:
 	go run -ldflags "$(LDFLAGS_SHARED)" --tags "$(TAGS)" $(MAIN) schema -o docs/schema.json

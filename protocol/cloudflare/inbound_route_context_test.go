@@ -14,7 +14,7 @@ func TestRouterDialerRouteContextDetachesFromDialContext(t *testing.T) {
 	dialer := &routerDialer{ctx: shutdownCtx}
 	dialCtx, dialCancel := context.WithCancel(context.Background())
 	routeCtx, _, closed := dialer.routeContext(dialCtx)
-	defer closed()
+	defer closed(nil)
 	dialCancel()
 	select {
 	case <-routeCtx.Done():
@@ -27,7 +27,7 @@ func TestRouterDialerRouteContextFollowsShutdown(t *testing.T) {
 	shutdownCtx, shutdown := context.WithCancel(context.Background())
 	dialer := &routerDialer{ctx: shutdownCtx}
 	routeCtx, _, closed := dialer.routeContext(context.Background())
-	defer closed()
+	defer closed(nil)
 	shutdown()
 	select {
 	case <-routeCtx.Done():
@@ -44,7 +44,7 @@ func TestRouterDialerRouteContextStopsFollowingShutdownAfterClose(t *testing.T) 
 	defer shutdown()
 	dialer := &routerDialer{ctx: shutdownCtx}
 	routeCtx, _, closed := dialer.routeContext(context.Background())
-	closed()
+	closed(nil)
 	shutdown()
 	select {
 	case <-routeCtx.Done():

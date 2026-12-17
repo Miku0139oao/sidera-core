@@ -132,11 +132,9 @@ func (b *webBridge) serveWebSocket(writer http.ResponseWriter, request *http.Req
 		activity: activity,
 		workers:  &sessionWorkers,
 	}
-	sessionWorkers.Add(1)
-	go func() {
-		defer sessionWorkers.Done()
+	sessionWorkers.Go(func() {
 		keepWebSocketAlive(ctx, cancel, conn, activity, webSocketPingInterval)
-	}()
+	})
 	b.grpcServer.ServeHTTP(response, grpcRequest)
 	response.writeTrailerFrame()
 	_ = conn.Close(websocket.StatusNormalClosure, "")
@@ -355,11 +353,7 @@ func (r *webSocketBodyReader) Read(buffer []byte) (int, error) {
 		}
 		if payload[0] == 1 {
 			if r.workers != nil {
-				r.workers.Add(1)
-				go func() {
-					defer r.workers.Done()
-					r.waitForClose()
-				}()
+				r.workers.Go(r.waitForClose)
 			} else {
 				go r.waitForClose()
 			}
