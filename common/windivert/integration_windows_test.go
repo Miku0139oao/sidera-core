@@ -89,7 +89,7 @@ func cachedDriverPath(t *testing.T) string {
 	t.Helper()
 	base, err := os.UserCacheDir()
 	require.NoError(t, err)
-	return filepath.Join(base, "sing-box", "windivert", "v"+AssetVersion, driverSysName())
+	return filepath.Join(base, "sidera", "windivert", "v"+AssetVersion, driverSysName())
 }
 
 // The driver does not unload when the last handle closes: it stays running

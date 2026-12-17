@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -199,5 +201,58 @@ func TestProcessPathOfReplacedExecutable(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	require.Equal(t, []string{tmpPath}, processPaths)
+	require.Equal(t, []string{tmpPath}, processPaths, replacedExecutableDiagnostics(child.Process.Pid, inode, tmpPath))
+}
+
+func replacedExecutableDiagnostics(pid int, inode uint32, tmpPath string) string {
+	var details []string
+	details = append(details, fmt.Sprintf("uid=%d euid=%d runtime=%s", os.Getuid(), os.Geteuid(), runtime.Version()))
+	if release, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
+		details = append(details, "kernel="+strings.TrimSpace(string(release)))
+	}
+	details = append(details, fmt.Sprintf("pid=%d kill0=%v", pid, syscall.Kill(pid, 0)))
+	if stat, err := os.Stat(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+		details = append(details, fmt.Sprintf("procstat-size=%d", stat.Size()))
+	} else {
+		details = append(details, fmt.Sprintf("procstat-err=%v", err))
+	}
+	if exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err == nil {
+		details = append(details, fmt.Sprintf("exe=%q", exe))
+	} else {
+		details = append(details, fmt.Sprintf("exe-err=%v", err))
+	}
+	if fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid)); err == nil {
+		var links []string
+		for _, fd := range fds {
+			if link, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", pid, fd.Name())); err == nil {
+				links = append(links, fd.Name()+"->"+link)
+			} else {
+				links = append(links, fd.Name()+"->err:"+err.Error())
+			}
+		}
+		details = append(details, "fds=["+strings.Join(links, ",")+"]")
+	} else {
+		details = append(details, fmt.Sprintf("fds-err=%v", err))
+	}
+	if _, err := os.Stat(tmpPath); err == nil {
+		details = append(details, "tmp-exists=true")
+	} else {
+		details = append(details, "tmp-exists=false")
+	}
+	details = append(details, fmt.Sprintf("want-inode=%d", inode))
+	if all, err := buildProcessPathByUIDCache(processPathsAllUsers); err == nil {
+		details = append(details, fmt.Sprintf("inode-entry=%v", all[inode]))
+		var matches []string
+		for key, paths := range all {
+			for _, path := range paths {
+				if path == tmpPath || strings.HasSuffix(path, "/sleep") {
+					matches = append(matches, fmt.Sprintf("%d:%s", key, path))
+				}
+			}
+		}
+		details = append(details, "matching=["+strings.Join(matches, ",")+"]")
+	} else {
+		details = append(details, fmt.Sprintf("rescan-err=%v", err))
+	}
+	return strings.Join(details, " ")
 }

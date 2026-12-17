@@ -423,7 +423,7 @@ func TestLegacyUserRenameSingleMembershipPreservesAccountLimits(t *testing.T) {
 	require.Len(t, a.store.Accounts, 1)
 	require.Equal(t, "renamed", a.store.Accounts["global"].Name)
 	require.EqualValues(t, 4096, a.store.Accounts["global"].QuotaBytes)
-	require.EqualValues(t, 4102444800000, a.store.Accounts["global"].ExpiresAt)
+	require.EqualValues(t, int64(4102444800000), a.store.Accounts["global"].ExpiresAt)
 	require.Len(t, managed.users, 1)
 	require.Equal(t, "renamed", managed.users[0].Name)
 }

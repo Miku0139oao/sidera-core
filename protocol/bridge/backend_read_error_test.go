@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	"github.com/sagernet/sing-tun"
-	"golang.org/x/sys/unix"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 // The bridge batch read loop relies on sing-tun's read error classification:
