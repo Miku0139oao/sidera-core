@@ -85,36 +85,37 @@ type adminAPI struct {
 	userAliasUnused     map[string]bool
 	processSignalReload bool
 
-	storeAccess           sync.RWMutex
-	store                 adminStore
-	mutation              sync.Mutex
-	saveAccess            sync.Mutex
-	trafficAccess         sync.Mutex
-	trafficBaselines      map[uuid.UUID]adminTrafficBaseline
-	pendingTrafficAccess  sync.Mutex
-	pendingTraffic        map[adminTrafficKey]adminTrafficEvent
-	runCtx                context.Context
-	cancel                context.CancelFunc
-	workers               sync.WaitGroup
-	handlerAccess         sync.Mutex
-	handlers              sync.WaitGroup
-	closing               bool
-	stopAdmissionOnce     sync.Once
-	finalizeOnce          sync.Once
-	finalizeErr           error
-	reloadWorkerOnce      sync.Once
-	reloadRequests        chan struct{}
-	reloadPending         atomic.Bool
-	reloadDelay           time.Duration
-	reloadSignal          func() error
-	stateSaveBarrier      func(string) error
-	checkpointBarrier     func()
-	overviewAccess        sync.Mutex
-	overviewContent       []byte
-	overviewExpires       time.Time
-	removeTrafficOpenHook func()
-	removeTrafficHook     func()
-	dirty                 atomic.Bool
+	storeAccess             sync.RWMutex
+	store                   adminStore
+	mutation                sync.Mutex
+	saveAccess              sync.Mutex
+	trafficAccess           sync.Mutex
+	trafficBaselines        map[uuid.UUID]adminTrafficBaseline
+	pendingTrafficAccess    sync.Mutex
+	pendingTraffic          map[adminTrafficKey]adminTrafficEvent
+	runCtx                  context.Context
+	cancel                  context.CancelFunc
+	workers                 sync.WaitGroup
+	handlerAccess           sync.Mutex
+	handlers                sync.WaitGroup
+	closing                 bool
+	stopAdmissionOnce       sync.Once
+	finalizeOnce            sync.Once
+	finalizeErr             error
+	reloadWorkerOnce        sync.Once
+	reloadRequests          chan struct{}
+	reloadPending           atomic.Bool
+	reloadDelay             time.Duration
+	reloadSignal            func() error
+	stateSaveBarrier        func(string) error
+	checkpointBarrier       func()
+	overviewAccess          sync.Mutex
+	overviewContent         []byte
+	overviewExpires         time.Time
+	removeTrafficOpenHook   func()
+	removeTrafficHook       func()
+	trafficBackpressureHook func()
+	dirty                   atomic.Bool
 }
 
 type adminInboundRuntime struct {
@@ -943,6 +944,9 @@ func (a *adminAPI) recordTraffic(metadata *trafficcontrol.TrackerMetadata) {
 		}
 		// The fixed-size identity map is full. Backpressure this close until the
 		// current mutation commits or rolls back, then flush without dropping it.
+		if a.trafficBackpressureHook != nil {
+			a.trafficBackpressureHook()
+		}
 		a.mutation.Lock()
 		a.flushPendingTrafficLocked()
 		a.applyTrafficEventsLocked([]adminTrafficEvent{event})
