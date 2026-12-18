@@ -449,6 +449,14 @@ func (s *Service) getAccessToken(ctx context.Context) (string, error) {
 		return "", context.Cause(s.refreshCtx)
 	case refreshed := <-result:
 		if refreshed.Err != nil {
+			// Once the service is closing, a waiter that registered after the
+			// in-flight refresh settled may start a new refresh that fails with
+			// net.ErrClosed. The service context is already cancelled at that
+			// point, so report the cancellation consistently with the other
+			// select branches instead of the closed-service error.
+			if cause := context.Cause(s.refreshCtx); cause != nil {
+				return "", cause
+			}
 			return "", refreshed.Err
 		}
 		return refreshed.Val.(string), nil

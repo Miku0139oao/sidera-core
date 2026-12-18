@@ -14,6 +14,7 @@ on:
         default: "All"
         options:
           - All
+          - Core
           - Binary
           - Android
           - Windows
@@ -119,7 +120,7 @@ jobs:
 
   build:
     name: Build binary
-    if: github.event_name != 'workflow_dispatch' || inputs.build == 'All' || inputs.build == 'Binary'
+    if: github.event_name != 'workflow_dispatch' || inputs.build == 'All' || inputs.build == 'Core' || inputs.build == 'Binary'
     runs-on: ubuntu-26.04
     needs:
       - calculate_version
@@ -379,11 +380,15 @@ jobs:
             NOTICE.md=/usr/share/doc/sidera/NOTICE.md \
             UPSTREAM.md=/usr/share/doc/sidera/UPSTREAM.md \
             release/licenses/=/usr/share/licenses/sidera/third-party/
-          rm -rf $HOME/.gnupg
-          gpg --pinentry-mode loopback --passphrase "${{ secrets.GPG_PASSPHRASE }}" --import <<EOF
+          if [ -n "${{ secrets.GPG_KEY }}" ]; then
+            rm -rf $HOME/.gnupg
+            gpg --pinentry-mode loopback --passphrase "${{ secrets.GPG_PASSPHRASE }}" --import <<EOF
           ${{ secrets.GPG_KEY }}
           EOF
-          debsigs --sign=origin -k ${{ secrets.GPG_KEY_ID }} --gpgopts '--pinentry-mode loopback --passphrase "${{ secrets.GPG_PASSPHRASE }}"' dist/*.deb
+            debsigs --sign=origin -k ${{ secrets.GPG_KEY_ID }} --gpgopts '--pinentry-mode loopback --passphrase "${{ secrets.GPG_PASSPHRASE }}"' dist/*.deb
+          else
+            echo "GPG signing secrets are not configured; leaving DEB packages unsigned." >&2
+          fi
       - name: Package RPM
         if: matrix.rpm != ''
         run: |-
@@ -400,14 +405,18 @@ jobs:
             NOTICE.md=/usr/share/doc/sidera/NOTICE.md \
             UPSTREAM.md=/usr/share/doc/sidera/UPSTREAM.md \
             release/licenses/=/usr/share/licenses/sidera/third-party/
-          cat > $HOME/.rpmmacros <<EOF
+          if [ -n "${{ secrets.GPG_KEY }}" ]; then
+            cat > $HOME/.rpmmacros <<EOF
           %_gpg_name ${{ secrets.GPG_KEY_ID }}
           %_gpg_sign_cmd_extra_args --pinentry-mode loopback --passphrase ${{ secrets.GPG_PASSPHRASE }}
           EOF
-          gpg --pinentry-mode loopback --passphrase "${{ secrets.GPG_PASSPHRASE }}" --import <<EOF
+            gpg --pinentry-mode loopback --passphrase "${{ secrets.GPG_PASSPHRASE }}" --import <<EOF
           ${{ secrets.GPG_KEY }}
           EOF
-          rpmsign --addsign dist/*.rpm
+            rpmsign --addsign dist/*.rpm
+          else
+            echo "GPG signing secrets are not configured; leaving RPM packages unsigned." >&2
+          fi
       - name: Package Pacman
         if: matrix.pacman != ''
         run: |-
@@ -495,7 +504,7 @@ jobs:
           path: "dist"
   build_darwin:
     name: Build Darwin binaries
-    if: ${{ !failure() && !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.build == 'All' || inputs.build == 'Binary') }}
+    if: ${{ !failure() && !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.build == 'All' || inputs.build == 'Core' || inputs.build == 'Binary') }}
     runs-on: macos-latest
     needs:
       - calculate_version
@@ -573,7 +582,7 @@ jobs:
           path: "dist"
   build_windows:
     name: Build Windows binaries
-    if: github.event_name != 'workflow_dispatch' || inputs.build == 'All' || inputs.build == 'Binary'
+    if: github.event_name != 'workflow_dispatch' || inputs.build == 'All' || inputs.build == 'Core' || inputs.build == 'Binary'
     runs-on: windows-latest
     needs:
       - calculate_version
@@ -1635,8 +1644,9 @@ jobs:
   upload:
     name: Upload complete release inventory
     # Partial build selections remain downloadable workflow artifacts, but may
-    # not replace a shared GitHub release or its checksum manifest.
-    if: "always() && !failure() && !cancelled() && github.event_name == 'workflow_dispatch' && inputs.build == 'All'"
+    # not replace a shared GitHub release or its checksum manifest. Core
+    # publishes the core binary inventory without the client applications.
+    if: "always() && !failure() && !cancelled() && github.event_name == 'workflow_dispatch' && (inputs.build == 'All' || inputs.build == 'Core')"
     runs-on: ubuntu-latest
     permissions:
       contents: write

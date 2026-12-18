@@ -245,7 +245,11 @@ func TestPendingTrafficOverflowBackpressuresWithoutLoss(t *testing.T) {
 	trackerID := uuid.Must(uuid.NewV4())
 	a.trafficBaselines[trackerID] = adminTrafficBaseline{UserID: overflowID}
 	attempted := make(chan struct{})
+	backpressured := make(chan struct{})
 	done := make(chan struct{})
+	a.trafficBackpressureHook = func() {
+		close(backpressured)
+	}
 	go func() {
 		close(attempted)
 		a.recordTraffic(&trafficcontrol.TrackerMetadata{
@@ -255,6 +259,11 @@ func TestPendingTrafficOverflowBackpressuresWithoutLoss(t *testing.T) {
 		close(done)
 	}()
 	<-attempted
+	select {
+	case <-backpressured:
+	case <-done:
+		t.Fatal("overflow traffic was not backpressured")
+	}
 	select {
 	case <-done:
 		t.Fatal("overflow traffic was not backpressured")
