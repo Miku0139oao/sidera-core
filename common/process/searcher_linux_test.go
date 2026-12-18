@@ -160,15 +160,29 @@ func TestLinuxSearcherReportsEveryProcessSharingSocket(t *testing.T) {
 	require.Contains(t, info.ProcessPaths, childPath)
 }
 
+const replacedExecutableHelperEnv = "SIDERA_TEST_REPLACED_EXECUTABLE_HELPER"
+
+// TestProcessPathOfReplacedExecutableHelper is re-executed from a temporary
+// copy by TestProcessPathOfReplacedExecutable. It keeps the inherited socket
+// descriptor open until the parent kills it.
+func TestProcessPathOfReplacedExecutableHelper(t *testing.T) {
+	if os.Getenv(replacedExecutableHelperEnv) != "1" {
+		t.Skip("helper process for TestProcessPathOfReplacedExecutable")
+	}
+	time.Sleep(30 * time.Second)
+}
+
 func TestProcessPathOfReplacedExecutable(t *testing.T) {
 	t.Parallel()
-	sleepPath, err := exec.LookPath("sleep")
-	if err != nil {
-		t.Skip("sleep binary not available: ", err)
-	}
-	content, err := os.ReadFile(sleepPath)
+	// Re-execute the test binary from a temporary copy rather than a system
+	// utility: utilities that validate their own /proc/self/exe path against
+	// their invoked name (the uutils multicall binaries on Ubuntu 26.04)
+	// refuse to start once the executable has been unlinked.
+	executable, err := os.Executable()
 	require.NoError(t, err)
-	tmpPath := filepath.Join(t.TempDir(), "sleep")
+	content, err := os.ReadFile(executable)
+	require.NoError(t, err)
+	tmpPath := filepath.Join(t.TempDir(), "replaced-executable")
 	require.NoError(t, os.WriteFile(tmpPath, content, 0o755))
 
 	socketConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -177,7 +191,8 @@ func TestProcessPathOfReplacedExecutable(t *testing.T) {
 	socketFile, err := socketConn.File()
 	require.NoError(t, err)
 
-	child := exec.Command(tmpPath, "30")
+	child := exec.Command(tmpPath, "-test.run=^TestProcessPathOfReplacedExecutableHelper$")
+	child.Env = append(os.Environ(), replacedExecutableHelperEnv+"=1")
 	child.ExtraFiles = []*os.File{socketFile}
 	require.NoError(t, child.Start())
 	t.Cleanup(func() {
@@ -245,7 +260,7 @@ func replacedExecutableDiagnostics(pid int, inode uint32, tmpPath string) string
 		var matches []string
 		for key, paths := range all {
 			for _, path := range paths {
-				if path == tmpPath || strings.HasSuffix(path, "/sleep") {
+				if path == tmpPath || strings.HasSuffix(path, "/"+filepath.Base(tmpPath)) {
 					matches = append(matches, fmt.Sprintf("%d:%s", key, path))
 				}
 			}
