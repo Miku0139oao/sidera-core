@@ -35,6 +35,7 @@ import (
 	"github.com/Miku0139oao/sidera-core/protocol/ssh"
 	"github.com/Miku0139oao/sidera-core/protocol/tor"
 	"github.com/Miku0139oao/sidera-core/protocol/trojan"
+	"github.com/Miku0139oao/sidera-core/protocol/tsubasa"
 	"github.com/Miku0139oao/sidera-core/protocol/tun"
 	"github.com/Miku0139oao/sidera-core/protocol/vless"
 	"github.com/Miku0139oao/sidera-core/protocol/vmess"
@@ -100,6 +101,7 @@ func OutboundRegistry() *outbound.Registry {
 	shadowtls.RegisterOutbound(registry)
 	vless.RegisterOutbound(registry)
 	anytls.RegisterOutbound(registry)
+	tsubasa.RegisterOutbound(registry)
 
 	registerQUICOutbounds(registry)
 	registerStubForRemovedOutbounds(registry)

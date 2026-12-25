@@ -30,6 +30,7 @@
 | `vless`        | [VLESS](./vless/)               |
 | `shadowtls`    | [ShadowTLS](./shadowtls/)       |
 | `tuic`         | [TUIC](./tuic/)                 |
+| `tsubasa`      | [Tsubasa](./tsubasa/)           |
 | `hysteria2`    | [Hysteria2](./hysteria2/)       |
 | `anytls`       | [AnyTLS](./anytls/)             |
 | `snell`        | [Snell](./snell/)               |
