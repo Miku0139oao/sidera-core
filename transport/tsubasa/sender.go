@@ -23,6 +23,14 @@ type sentPacket struct {
 	retries int
 }
 
+// fecStripe remembers an FEC stripe until the peer has settled all of its
+// packets. The watermark (below) must not pass its first packet meanwhile:
+// a peer discards a stripe older than the watermark and could no longer apply
+// the repairs sent for it.
+type fecStripe struct {
+	first, end uint64 // end is the first packet after the stripe's members
+}
+
 type sender struct {
 	next, acked, settled, recovery uint64
 	pending                        []sentPacket
@@ -33,6 +41,7 @@ type sender struct {
 	first   uint64
 	started time.Time
 	sources [][]byte
+	stripes []fecStripe
 }
 
 func (s *sender) init() {
@@ -48,14 +57,23 @@ func (s *sender) path(n int) byte {
 	return byte(i)
 }
 
-// 未刷出的条带可能包含已确认的包。两份修复都发出前仍需对端保留这些源。
+// 未刷出的条带可能包含已确认的包。两份修复都发出前仍需对端保留这些源；
+// 已刷出的条带在对端结算完所有成员之前同样要保持水位。
 func (s *sender) floor() uint64 {
+	settled := max(s.acked, s.settled)
+	for len(s.stripes) != 0 && s.stripes[0].end <= settled {
+		s.stripes[0] = fecStripe{}
+		s.stripes = s.stripes[1:]
+	}
 	pn := s.next
 	if len(s.pending) != 0 {
 		pn = s.pending[0].pn
 	}
 	if s.first != 0 && s.first < pn {
 		pn = s.first
+	}
+	if len(s.stripes) != 0 && s.stripes[0].first < pn {
+		pn = s.stripes[0].first
 	}
 	return pn
 }
@@ -69,10 +87,15 @@ func (s *sender) ack(t *ackReport, now time.Time) bool {
 		return false
 	}
 	// 累计确认不动时，settled 仍能表明缺口后有更新的包已越过重排等待期。
+	progress := false
 	if t.settled > s.settled && t.settled <= t.largest+1 {
 		s.settled = t.settled
+		progress = true
 	}
 	if t.next == s.acked {
+		if progress {
+			s.resetRetries()
+		}
 		return false
 	}
 	s.acked = t.next
@@ -81,6 +104,7 @@ func (s *sender) ack(t *ackReport, now time.Time) bool {
 		n++
 	}
 	if n == 0 {
+		s.resetRetries()
 		return true
 	}
 
@@ -109,7 +133,16 @@ func (s *sender) ack(t *ackReport, now time.Time) bool {
 		s.pending[i] = sentPacket{}
 	}
 	s.pending = s.pending[n:]
+	s.resetRetries()
 	return true
+}
+
+// resetRetries keeps the retry cap for a peer that has gone quiet: while
+// acknowledgements advance, a missing packet keeps being retransmitted.
+func (s *sender) resetRetries() {
+	for i := range s.pending {
+		s.pending[i].retries = 0
+	}
 }
 
 func (s *sender) sampleRTT(sample time.Duration) {
@@ -182,8 +215,8 @@ func (s *sender) queue(f streamFrame, fec bool, budget int, now time.Time, emit 
 }
 
 func (s *sender) flush(emit func([]byte) error) error {
-	// 种子 0、1 在八个相邻源对上均线性独立，可恢复任一完整成员。
-	f := streamFrame{kind: frameRepair, id: s.first, offset: s.next - 1 - s.first, value: uint64(len(s.sources) / 2)}
+	members := uint64(len(s.sources) / 2)
+	f := streamFrame{kind: frameRepair, id: s.first, offset: s.next - 1 - s.first, value: members}
 	for f.seed = 0; f.seed < 2; f.seed++ {
 		f.data = streamFEC.encodeRepair(s.sources, f.seed)
 		own := appendFrameInts(nil, s.next, s.next-s.floor())
@@ -192,6 +225,7 @@ func (s *sender) flush(emit func([]byte) error) error {
 		}
 		s.next++
 	}
+	s.stripes = append(s.stripes, fecStripe{first: s.first, end: s.first + members})
 	s.sources, s.first = nil, 0
 	return nil
 }

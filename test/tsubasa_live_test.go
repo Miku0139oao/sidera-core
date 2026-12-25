@@ -111,8 +111,9 @@ func TestTsubasaLive(t *testing.T) {
 	require.NoError(t, testLargeDataWithPacketConnSize(t, testPort, 1200, dialUDP))
 }
 
-// TestTsubasaLiveUDPDomain checks that a domain destination is passed to the
-// server unresolved instead of being flattened to an IP address in the box.
+// TestTsubasaLiveUDPDomain checks that a domain UDP destination is carried
+// through the box and answered. That the domain reaches the server unresolved
+// is asserted by the packet connection unit tests in transport/tsubasa.
 func TestTsubasaLiveUDPDomain(t *testing.T) {
 	startTsubasaInstance(t)
 	listener, err := listenPacket("udp", ":"+strconv.Itoa(int(testPort)))

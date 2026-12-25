@@ -8,6 +8,6 @@ type TsubasaOutboundOptions struct {
 	MTU        int         `json:"mtu,omitempty"`
 	FEC        bool        `json:"fec,omitempty"`
 	Obfs       bool        `json:"obfs,omitempty"`
-	ObfsPrefix string      `json:"obfs_prefix,omitempty"`
+	ObfsPrefix string      `json:"obfs_prefix,omitempty" enum:"none,tls"`
 	Network    NetworkList `json:"network,omitempty"`
 }

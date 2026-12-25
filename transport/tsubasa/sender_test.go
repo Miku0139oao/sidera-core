@@ -223,3 +223,70 @@ func TestSenderTimeout(t *testing.T) {
 	}
 	t.Fatal("missing timeout")
 }
+
+func TestSenderKeepsStripeWatermark(t *testing.T) {
+	var s sender
+	s.init()
+	now := time.Now()
+	var out sentFrames
+	for i := range stripeSize {
+		if err := s.queue(streamFrame{kind: frameData, offset: uint64(i), data: []byte{byte(i)}}, true, 1200, now, out.emit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(out) != stripeSize+2 {
+		t.Fatalf("expected %d packets, got %d", stripeSize+2, len(out))
+	}
+	// The first packet arrived and the second is missing, while the rest of
+	// the stripe is still pending: the watermark must not pass the stripe.
+	if !s.ack(&ackReport{largest: 1, settled: 2, next: 2}, now) {
+		t.Fatal("ack did not advance")
+	}
+	if err := s.queue(streamFrame{kind: framePing}, true, 1200, now, out.emit); err != nil {
+		t.Fatal(err)
+	}
+	pn, back, frames, _, err := parseStreamPacket(out[len(out)-1])
+	if err != nil || len(frames) == 0 || frames[0].kind != frameMember {
+		t.Fatalf("bad packet %x: %v", out[len(out)-1], err)
+	}
+	if pn-back != 1 {
+		t.Fatalf("watermark %d passed the unacknowledged stripe at 1 (pn %d)", pn-back, pn)
+	}
+	// Once the peer settles the stripe, the watermark advances to the oldest
+	// unacknowledged packet.
+	s.ack(&ackReport{largest: 10, settled: 11, next: 2}, now)
+	if err := s.queue(streamFrame{kind: framePing}, true, 1200, now, out.emit); err != nil {
+		t.Fatal(err)
+	}
+	pn, back, _, _, err = parseStreamPacket(out[len(out)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pn-back != 2 {
+		t.Fatalf("watermark %d did not advance past the settled stripe (pn %d)", pn-back, pn)
+	}
+}
+
+func TestSenderRetryProgress(t *testing.T) {
+	var s sender
+	s.init()
+	now := time.Now()
+	var out sentFrames
+	for range 10 {
+		if err := s.queue(streamFrame{kind: frameData}, false, 1200, now, out.emit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 2; i <= 10; i++ {
+		now = now.Add(4 * time.Second)
+		if i%2 == 0 {
+			// The head is missing, but later packets arrive and the peer keeps
+			// making progress.
+			s.ack(&ackReport{largest: uint64(i), settled: uint64(i + 1), next: 1}, now)
+		}
+		ok, err := s.tick(now, out.emit)
+		if err != nil || !ok {
+			t.Fatalf("tick %d: ok=%v err=%v", i, ok, err)
+		}
+	}
+}

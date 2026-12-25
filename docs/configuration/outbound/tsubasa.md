@@ -82,7 +82,7 @@ Both are enabled by default.
 
 ### Server
 
-Requires a Tsubasa v2 (310 generation or later) server started with streams, such as `tsubasa-tun -streams`. TCP connections are opened as reliable streams; UDP datagrams are carried on streams to `udp:` destinations and require the server to announce datagram support. Each UDP datagram must fit in one tunnel packet and is not retransmitted unless repaired by FEC.
+Requires a Tsubasa v2 (310 generation or later) server started with streams, such as `tsubasa-tun -streams`. TCP connections are opened as reliable streams; UDP datagrams are carried on streams to `udp:` destinations and require the server to announce datagram support. Each UDP datagram must fit in one tunnel packet (roughly `mtu` minus the tunnel, stream and 64 bytes of datagram overhead) and is not retransmitted unless repaired by FEC; raise `mtu` when the path carries larger UDP payloads.
 
 ### Dial Fields
 

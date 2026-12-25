@@ -13573,7 +13573,11 @@
               "type": "boolean"
             },
             "obfs_prefix": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "none",
+                "tls"
+              ]
             },
             "network": {
               "anyOf": [

@@ -139,16 +139,42 @@ func (h *Outbound) connect(ctx context.Context) (*tsubasa.Client, error) {
 func (h *Outbound) start(s *tsubasaSession) {
 	dialCtx, cancel := context.WithTimeout(h.ctx, handshakeTimeout)
 	defer cancel()
+	// A domain server is resolved once for the whole session: paths that
+	// resolved to different addresses could not share the session keys.
+	var resolved M.Socksaddr
 	client, err := h.config.Dial(dialCtx, func(ctx context.Context) (net.Conn, error) {
-		return h.dialer.DialContext(ctx, N.NetworkUDP, h.server)
+		destination := h.server
+		if resolved.IsValid() {
+			destination = resolved
+		}
+		conn, err := h.dialer.DialContext(ctx, N.NetworkUDP, destination)
+		if err != nil {
+			return nil, err
+		}
+		if !resolved.IsValid() {
+			if remote := M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap(); remote.IsIP() && remote.Port == h.server.Port {
+				resolved = remote
+			}
+		}
+		return conn, nil
 	})
+	var discard *tsubasa.Client
 	h.access.Lock()
-	if err != nil {
-		h.session = nil
+	if h.session == s {
+		if err != nil {
+			h.session = nil
+		}
+	} else if err == nil {
+		// The session was invalidated while handshaking: waiters must not
+		// receive a client built for the old network or closed outbound.
+		err, discard, client = net.ErrClosed, client, nil
 	}
 	s.client, s.err = client, err
-	h.access.Unlock()
 	close(s.done)
+	h.access.Unlock()
+	if discard != nil {
+		discard.Close()
+	}
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -192,20 +218,23 @@ func (h *Outbound) listenPacket(ctx context.Context) (net.PacketConn, error) {
 }
 
 // InterfaceUpdated drops the current session after the host's network
-// changes; the next request establishes a new one.
+// changes; the next request establishes a new one. A handshake still in
+// flight is detached and its result discarded when it completes.
 func (h *Outbound) InterfaceUpdated() {
 	h.access.Lock()
 	s := h.session
+	h.session = nil
 	h.access.Unlock()
 	if s == nil {
 		return
 	}
-	go func() {
-		<-s.done
+	select {
+	case <-s.done:
 		if s.client != nil {
 			s.client.Close()
 		}
-	}()
+	default:
+	}
 }
 
 func (h *Outbound) Close() error {

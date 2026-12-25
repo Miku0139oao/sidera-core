@@ -7,9 +7,11 @@ import (
 )
 
 const (
-	receiveWindow  = 1 << 16
-	receiveStripes = 512
-	receiveBytes   = 8 << 20
+	receiveWindow  = 1 << 18
+	receiveStripes = 1 << 12
+	// Matches the reference receiver's allowance above twice the connection
+	// window, so healthy high-BDP streams do not run out of stripe room.
+	receiveBytes = 2*connWindow + 4<<20
 )
 
 type receiver struct {
@@ -30,6 +32,8 @@ type receiveStripe struct {
 }
 
 func (r *receiver) report() *ackReport {
+	// This receiver delivers in order but does not hold holes for a reorder
+	// wait, so nothing at or below the largest number is waited for.
 	a := &ackReport{largest: r.largest, settled: r.largest + 1, next: r.next}
 	if a.next == 0 {
 		a.next = 1
@@ -77,7 +81,9 @@ func (r *receiver) accept(pn, back uint64, frames []streamFrame, own []byte, del
 		return nil
 	}
 	if pn-r.next >= receiveWindow {
-		return errStreamPacket
+		// Too far ahead to track: drop it like the path did; the sender
+		// retransmits it once the gap closes.
+		return nil
 	}
 	r.record(pn, back)
 	member := false
@@ -103,7 +109,9 @@ func (r *receiver) accept(pn, back uint64, frames []streamFrame, own []byte, del
 		i := sort.Search(len(r.stripes), func(i int) bool { return r.stripes[i].first >= first })
 		if i == len(r.stripes) || r.stripes[i].first != first {
 			if len(r.stripes) >= receiveStripes {
-				return errStreamPacket
+				// No room to track another stripe: its frames are still
+				// delivered below, only repair bookkeeping is skipped.
+				continue
 			}
 			r.stripes = append(r.stripes, nil)
 			copy(r.stripes[i+1:], r.stripes[i:])
@@ -134,7 +142,9 @@ func (r *receiver) add(s *receiveStripe, pn uint64, f streamFrame, own []byte, d
 		size = len(f.data)
 	}
 	if size > receiveBytes-r.buffered {
-		return errStreamPacket
+		// Over the stripe capacity: skip the bookkeeping, not the packet's
+		// own frames (which are delivered after this loop).
+		return nil
 	}
 	if f.kind == frameMember {
 		i := int(f.id)
@@ -171,7 +181,7 @@ func (r *receiver) add(s *receiveStripe, pn uint64, f streamFrame, own []byte, d
 			return nil
 		}
 		if s.repairs >= 1024 {
-			return errStreamPacket
+			return nil
 		}
 		s.codes[f.seed] = bytes.Clone(f.data)
 		s.repairs++
@@ -225,7 +235,9 @@ func (r *receiver) recover(s *receiveStripe, deliver func(streamFrame)) (bool, e
 		member := false
 		for _, f := range frames {
 			if f.kind == frameRepair {
-				return false, errStreamPacket
+				// A repair may ride in a member packet; it is stale once the
+				// member has been rebuilt.
+				continue
 			}
 			if f.kind == frameMember {
 				if member || f.id != uint64(i) || f.offset != pn-s.first {

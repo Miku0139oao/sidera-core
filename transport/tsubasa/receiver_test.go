@@ -96,8 +96,8 @@ func TestReceiverReportWindow(t *testing.T) {
 	if a := r.report(); a.next != 65 || a.more || len(a.stripes) != 1 || a.stripes[0].first != 66 || r.buffered != 5 {
 		t.Fatalf("unexpected report after advancing floor %+v", a)
 	}
-	if err := r.accept(65+receiveWindow, 1, nil, nil, deliver); err == nil {
-		t.Fatal("accepted excessive packet number gap")
+	if err := r.accept(65+receiveWindow, 1, nil, nil, deliver); err != nil {
+		t.Fatalf("dropped excessive packet number gap with error: %v", err)
 	}
 }
 
@@ -106,12 +106,30 @@ func TestReceiverRejectsInvalidRecovery(t *testing.T) {
 		memberPacket(1, 1, "wrong index"),
 		memberPacket(2, 0, "outside span"),
 		append([]byte{0, 1, frameGone}, memberPacket(1, 0, "report")...),
-		appendStreamFrame(memberPacket(1, 0, "nested"), streamFrame{kind: frameRepair}),
 	} {
 		var r receiver
 		frames := []streamFrame{repairFrame(0, 0, raw), repairFrame(1, 0, raw)}
 		if err := r.accept(2, 1, frames, nil, func(streamFrame) { t.Fatal("delivered invalid recovery") }); err == nil {
 			t.Fatalf("accepted invalid recovery %x", raw)
 		}
+	}
+}
+
+func TestReceiverRebuiltMemberWithCarriedRepair(t *testing.T) {
+	raw := appendStreamFrame(memberPacket(1, 0, "data"), streamFrame{kind: frameRepair, id: 1, data: []byte{0, 0}})
+	var r receiver
+	delivered := ""
+	deliver := func(f streamFrame) {
+		if f.kind == frameData {
+			delivered += string(f.data)
+		}
+	}
+	for pn, seed := range []uint32{0, 1} {
+		if err := r.accept(uint64(2+pn), uint64(1+pn), []streamFrame{repairFrame(seed, 0, raw)}, nil, deliver); err != nil {
+			t.Fatalf("accept repair %d: %v", seed, err)
+		}
+	}
+	if delivered != "data" {
+		t.Fatalf("delivered %q, want rebuilt member data", delivered)
 	}
 }

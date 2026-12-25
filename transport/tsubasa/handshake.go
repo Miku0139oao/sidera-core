@@ -294,24 +294,25 @@ func handshake(ctx context.Context, conn net.Conn, psk []byte, obfs bool, prefix
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	// A pending read must end on cancellation. The watcher is stopped and the
-	// deadline cleared only after it has exited, so a late cancellation cannot
-	// leave an expired deadline on the session's first path.
+	// Cancellation must be sticky: exchangePackets calls SetReadDeadline on
+	// every retry and would otherwise overwrite a one-shot deadline. Closing
+	// the path ends the exchange at once; the caller closes every path on error.
 	stopWatch := make(chan struct{})
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
 		select {
 		case <-ctx.Done():
-			_ = conn.SetDeadline(time.Now())
+			_ = conn.Close()
 		case <-stopWatch:
 		}
 	}()
 	defer func() {
 		close(stopWatch)
 		<-watchDone
-		if err != nil && ctx.Err() != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+		if ctx.Err() != nil {
 			err = ctx.Err()
+			return
 		}
 		if err == nil {
 			err = conn.SetDeadline(time.Time{})
