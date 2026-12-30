@@ -24,6 +24,10 @@ type LinuxSystemProxy struct {
 	isEnabled       bool
 }
 
+func shellSingleQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
 func NewSystemProxy(ctx context.Context, serverAddr M.Socksaddr, supportSOCKS bool, bypassDomain []string) (*LinuxSystemProxy, error) {
 	var sudoUser string
 	if os.Getuid() == 0 {
@@ -32,8 +36,13 @@ func NewSystemProxy(ctx context.Context, serverAddr M.Socksaddr, supportSOCKS bo
 	return NewLinuxSystemProxy(serverAddr, supportSOCKS, func(name string, args ...string) error {
 		if os.Getuid() != 0 {
 			return shell.Exec(name, args...).Attach().Run()
-		} else if sudoUser != "" {
-			return shell.Exec("su", "-", sudoUser, "-c", F.ToString(name, " ", strings.Join(args, " "))).Attach().Run()
+		} else if sudoUser != "" && !strings.HasPrefix(sudoUser, "-") {
+			quoted := make([]string, 0, len(args)+1)
+			quoted = append(quoted, shellSingleQuote(name))
+			for _, arg := range args {
+				quoted = append(quoted, shellSingleQuote(arg))
+			}
+			return shell.Exec("su", "-", sudoUser, "-c", strings.Join(quoted, " ")).Attach().Run()
 		} else {
 			return E.New("set system proxy: unable to set as root")
 		}

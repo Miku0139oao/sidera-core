@@ -427,7 +427,9 @@ func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, sou
 		metadata.User = userName
 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 	} else {
-		metadata.User = adapter.ContextFrom(ctx).User
+		if outer := adapter.ContextFrom(ctx); outer != nil {
+			metadata.User = outer.User
+		}
 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	}
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)

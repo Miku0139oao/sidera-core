@@ -155,6 +155,7 @@ func driveSteps(
 	writeOut func([]byte) error,
 ) ([]byte, error) {
 	buffer := initial
+	var owned bool
 	for {
 		result, stepErr := step(buffer)
 		if stepErr != nil {
@@ -167,12 +168,29 @@ func driveSteps(
 			}
 		}
 		if result.Incomplete {
-			// readMore reuses scratch storage, so keep the buffered handshake
-			// bytes in stable memory before the next read overwrites them.
-			buffer = append([]byte(nil), buffer...)
+			const maxHandshakeBuffer = 256 << 10
+			if len(buffer) >= maxHandshakeBuffer {
+				return nil, E.New("schannel: handshake buffer exceeds limit")
+			}
+			// readMore reuses scratch storage, so copy initial bytes out into
+			// owned memory once before the next read overwrites them.
+			if !owned {
+				next := make([]byte, len(buffer), max(len(buffer)*2, 4096))
+				copy(next, buffer)
+				buffer = next
+				owned = true
+			}
 			more, readErr := readMore()
 			if readErr != nil {
 				return nil, readErr
+			}
+			if len(buffer)+len(more) > maxHandshakeBuffer {
+				return nil, E.New("schannel: handshake buffer exceeds limit")
+			}
+			if cap(buffer) < len(buffer)+len(more) {
+				next := make([]byte, len(buffer), max(len(buffer)+len(more), len(buffer)*2))
+				copy(next, buffer)
+				buffer = next
 			}
 			buffer = append(buffer, more...)
 			continue
@@ -408,6 +426,10 @@ func (c *windowsTLSConn) readPlaintextLocked(appendCipher windowsTLSAppendCipher
 				c.cipher = nextCipher
 				if len(c.cipher) == 0 {
 					c.cipher = nil
+				} else if cap(c.cipher) > 64<<10 && len(c.cipher)*2 < cap(c.cipher) {
+					compacted := make([]byte, len(c.cipher))
+					copy(compacted, c.cipher)
+					c.cipher = compacted
 				}
 				if result.Renegotiate {
 					postErr := c.drivePostHandshake(readRaw)

@@ -128,7 +128,9 @@ func (h *Inbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
 }
 
 func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
-	metadata.User = adapter.ContextFrom(ctx).User
+	if outer := adapter.ContextFrom(ctx); outer != nil {
+		metadata.User = outer.User
+	}
 	h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()

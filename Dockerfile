@@ -3,22 +3,20 @@ LABEL maintainer="Miku0139oao"
 COPY . /go/src/github.com/Miku0139oao/sidera-core
 WORKDIR /go/src/github.com/Miku0139oao/sidera-core
 ARG TARGETOS TARGETARCH
-ARG GOPROXY=""
-ENV GOPROXY ${GOPROXY}
+ARG GOPROXY
+ENV GOPROXY=${GOPROXY}
 ENV CGO_ENABLED=0
-ENV GOOS=$TARGETOS
-ENV GOARCH=$TARGETARCH
 RUN set -ex \
     && apk add git build-base \
     && export COMMIT=$(git rev-parse --short HEAD) \
     && export VERSION=$(go run ./cmd/internal/read_tag) \
     && export TAGS=$(cat release/DEFAULT_BUILD_TAGS_OTHERS) \
     && export LDFLAGS_SHARED=$(cat release/LDFLAGS) \
-    && go build -v -trimpath -tags "$TAGS" \
+    && GOOS=$TARGETOS GOARCH=$TARGETARCH go build -v -trimpath -tags "$TAGS" \
         -o /go/bin/sidera \
         -ldflags "-X \"github.com/Miku0139oao/sidera-core/constant.Version=$VERSION\" $LDFLAGS_SHARED -s -w -buildid=" \
         ./cmd/sidera
-FROM --platform=$TARGETPLATFORM alpine AS dist
+FROM --platform=$TARGETPLATFORM alpine:3.25 AS dist
 LABEL maintainer="Miku0139oao"
 RUN set -ex \
     && apk add --no-cache --upgrade bash tzdata ca-certificates nftables

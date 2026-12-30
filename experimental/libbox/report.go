@@ -44,7 +44,7 @@ func baseReportMetadata() reportMetadata {
 
 func writeReportFile(destPath string, name string, content []byte) {
 	filePath := filepath.Join(destPath, name)
-	os.WriteFile(filePath, content, 0o666)
+	os.WriteFile(filePath, content, 0o600)
 	chownReport(filePath)
 }
 
@@ -69,7 +69,7 @@ func copyConfigSnapshot(destPath string) {
 }
 
 func initReportDir(path string) {
-	os.MkdirAll(path, 0o777)
+	os.MkdirAll(path, 0o700)
 	chownReport(path)
 }
 

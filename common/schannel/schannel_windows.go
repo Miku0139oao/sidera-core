@@ -634,7 +634,8 @@ func buildCertChainDER(leaf *windows.CertContext) ([][]byte, error) {
 	var chainPara windows.CertChainPara
 	chainPara.Size = uint32(unsafe.Sizeof(chainPara))
 	var chainCtx *windows.CertChainContext
-	err := windows.CertGetCertificateChain(0, leaf, nil, leaf.Store, &chainPara, 0, 0, &chainCtx)
+	const certChainCacheOnlyURLRetrieval = 0x00000004
+	err := windows.CertGetCertificateChain(0, leaf, nil, leaf.Store, &chainPara, certChainCacheOnlyURLRetrieval, 0, &chainCtx)
 	if err != nil {
 		return nil, err
 	}

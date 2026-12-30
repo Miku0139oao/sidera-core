@@ -9,6 +9,7 @@ package ktls
 import (
 	"bytes"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -155,11 +156,13 @@ func (c *Conn) readRecord() error {
 		// Note that data is owned by c.rawInput, following the Next call above,
 		// to avoid copying the plaintext. This is safe because c.rawInput is
 		// not read from or written to until c.input is drained.
+		c.retryCount = 0
 		c.rawConn.Input.Reset(data)
 	case recordTypeHandshake:
 		if len(data) == 0 {
 			return c.rawConn.In.SetErrorLocked(c.sendAlert(alertUnexpectedMessage))
 		}
+		c.retryCount = 0
 		c.rawConn.Hand.Write(data)
 	}
 
@@ -238,12 +241,12 @@ func (c *Conn) readRawRecord() (typ uint8, data []byte, err error) {
 
 // retryReadRecord recurs into readRecordOrCCS to drop a non-advancing record, like
 // a warning alert, empty application_data, or a change_cipher_spec in TLS 1.3.
-func (c *Conn) retryReadRecord( /*expectChangeCipherSpec bool*/ ) error {
-	//c.retryCount++
-	//if c.retryCount > maxUselessRecords {
-	//	c.sendAlert(alertUnexpectedMessage)
-	//	return c.in.setErrorLocked(errors.New("tls: too many ignored records"))
-	//}
+func (c *Conn) retryReadRecord( /*expectChangeCipherSpec*/ ) error {
+	c.retryCount++
+	if c.retryCount > maxUselessRecords {
+		c.sendAlert(alertUnexpectedMessage)
+		return c.rawConn.In.SetErrorLocked(errors.New("tls: too many ignored records"))
+	}
 	return c.readRecord( /*expectChangeCipherSpec*/ )
 }
 

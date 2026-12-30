@@ -73,9 +73,18 @@ func Read(reader io.Reader, recover bool) (ruleSetCompat option.PlainRuleSetComp
 	if err != nil {
 		return
 	}
-	bReader := bufio.NewReader(compressReader)
+	defer compressReader.Close()
+	const (
+		maxRuleSetDecompressedSize = 256 << 20
+		maxRuleSetRuleCount        = 1 << 20
+	)
+	bReader := bufio.NewReader(io.LimitReader(compressReader, maxRuleSetDecompressedSize))
 	length, err := binary.ReadUvarint(bReader)
 	if err != nil {
+		return
+	}
+	if length > maxRuleSetRuleCount {
+		err = E.New("rule-set rule count exceeds limit: ", length)
 		return
 	}
 	ruleSetCompat.Version = version

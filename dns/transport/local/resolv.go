@@ -36,7 +36,8 @@ func (conf *resolverConfig) tryUpdate(ctx context.Context, name string) {
 		conf.init(ctx)
 	})
 
-	if conf.dnsConfig.Load().noReload {
+	current := conf.dnsConfig.Load()
+	if current != nil && current.noReload {
 		return
 	}
 	if !conf.tryAcquireSema() {
@@ -54,12 +55,41 @@ func (conf *resolverConfig) tryUpdate(ctx context.Context, name string) {
 		if fi, err := os.Stat(name); err == nil {
 			mtime = fi.ModTime()
 		}
-		if mtime.Equal(conf.dnsConfig.Load().mtime) {
+		if current != nil && mtime.Equal(current.mtime) {
 			return
 		}
 	}
 	dnsConf := dnsReadConfig(ctx, name)
+	if dnsConf == nil {
+		return
+	}
+	if runtime.GOOS == "windows" && current != nil && dnsConfigEqual(current, dnsConf) {
+		return
+	}
 	conf.dnsConfig.Store(dnsConf)
+}
+
+func dnsConfigEqual(a, b *dnsConfig) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || len(a.servers) != len(b.servers) || len(a.search) != len(b.search) ||
+		a.ndots != b.ndots || a.timeout != b.timeout || a.attempts != b.attempts ||
+		a.rotate != b.rotate || a.unknownOpt != b.unknownOpt || a.singleRequest != b.singleRequest ||
+		a.useTCP != b.useTCP || a.trustAD != b.trustAD || a.noReload != b.noReload {
+		return false
+	}
+	for i := range a.servers {
+		if a.servers[i] != b.servers[i] {
+			return false
+		}
+	}
+	for i := range a.search {
+		if a.search[i] != b.search[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (conf *resolverConfig) tryAcquireSema() bool {

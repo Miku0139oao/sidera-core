@@ -119,7 +119,9 @@ func (h *RelayInbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
 }
 
 func (h *RelayInbound) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
-	metadata.User = adapter.ContextFrom(ctx).User
+	if outer := adapter.ContextFrom(ctx); outer != nil {
+		metadata.User = outer.User
+	}
 	destinationIndex, loaded := auth.UserFromContext[int](ctx)
 	if !loaded {
 		return os.ErrInvalid

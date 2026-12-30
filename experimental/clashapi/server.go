@@ -3,6 +3,7 @@ package clashapi
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"errors"
 	"net"
 	"net/http"
@@ -83,8 +84,10 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 		endpoint:  service.FromContext[adapter.EndpointManager](ctx),
 		logger:    logFactory.NewLogger("clash-api"),
 		httpServer: &http.Server{
-			Addr:    options.ExternalController,
-			Handler: chiRouter,
+			Addr:              options.ExternalController,
+			Handler:           chiRouter,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       2 * time.Minute,
 		},
 		trafficManager:           trafficManager,
 		urlTestHistory:           urlTestHistory,
@@ -259,7 +262,7 @@ func authentication(serverSecret string) func(next http.Handler) http.Handler {
 			// Browser websocket not support custom header
 			if r.Header.Get("Upgrade") == "websocket" && r.URL.Query().Get("token") != "" {
 				token := r.URL.Query().Get("token")
-				if token != serverSecret {
+				if subtle.ConstantTimeCompare([]byte(token), []byte(serverSecret)) != 1 {
 					render.Status(r, http.StatusUnauthorized)
 					render.JSON(w, r, ErrUnauthorized)
 					return
@@ -272,7 +275,7 @@ func authentication(serverSecret string) func(next http.Handler) http.Handler {
 			bearer, token, found := strings.Cut(header, " ")
 
 			hasInvalidHeader := bearer != "Bearer"
-			hasInvalidSecret := !found || token != serverSecret
+			hasInvalidSecret := !found || subtle.ConstantTimeCompare([]byte(token), []byte(serverSecret)) != 1
 			if hasInvalidHeader || hasInvalidSecret {
 				render.Status(r, http.StatusUnauthorized)
 				render.JSON(w, r, ErrUnauthorized)

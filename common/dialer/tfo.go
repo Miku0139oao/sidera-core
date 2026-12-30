@@ -102,7 +102,9 @@ func (c *slowOpenConn) Write(b []byte) (n int, err error) {
 		default:
 		}
 	}
-	n = len(b)
+	if err == nil {
+		n = len(b)
+	}
 	close(c.create)
 	return
 }
@@ -188,7 +190,7 @@ func (c *slowOpenConn) WriteTo(w io.Writer) (n int64, err error) {
 				return 0, c.err
 			}
 		case <-c.done:
-			return 0, c.err
+			return 0, os.ErrClosed
 		}
 	}
 	return bufio.Copy(w, c.conn.Load())

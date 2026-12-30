@@ -30,7 +30,7 @@ func dnsReadConfig(ctx context.Context, _ string) *dnsConfig {
 	}()
 	addresses, err := adapterAddresses()
 	if err != nil {
-		return nil
+		return conf
 	}
 	var dnsAddresses []struct {
 		ifName string

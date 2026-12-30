@@ -99,7 +99,11 @@ func (c *XorConn) Write(b []byte) (int, error) {
 			c.CTR.XORKeyStream(remaining, remaining)
 			break
 		}
-		c.OutSkip, _ = DecodeHeader(append(c.OutHeader, remaining[:need]...))
+		skip, err := DecodeHeader(append(c.OutHeader, remaining[:need]...))
+		if err != nil {
+			return 0, err
+		}
+		c.OutSkip = skip
 		c.OutHeader = c.OutHeader[:0]
 		c.CTR.XORKeyStream(remaining[:need], remaining[:need])
 		remaining = remaining[need:]
@@ -138,7 +142,11 @@ func (c *XorConn) Read(b []byte) (int, error) {
 			break
 		}
 		c.PeerCTR.XORKeyStream(remaining[:need], remaining[:need])
-		c.InSkip, _ = DecodeHeader(append(c.InHeader, remaining[:need]...))
+		skip, err := DecodeHeader(append(c.InHeader, remaining[:need]...))
+		if err != nil {
+			return 0, err
+		}
+		c.InSkip = skip
 		c.InHeader = c.InHeader[:0]
 		remaining = remaining[need:]
 	}

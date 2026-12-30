@@ -1602,7 +1602,7 @@ func appendDomainMatch(result map[string]any, domains []string) error {
 			if substring == "" {
 				regex = append(regex, "^[^.]*$")
 			} else {
-				regex = append(regex, "^[^.]*"+substring+"[^.]*$")
+				regex = append(regex, "^[^.]*"+regexp.QuoteMeta(substring)+"[^.]*$")
 			}
 		case strings.HasPrefix(domain, "geosite:") || strings.HasPrefix(domain, "ext:"):
 			return E.New("geodata domain rule is not implemented: ", domain)

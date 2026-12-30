@@ -2,6 +2,7 @@ package mux
 
 import (
 	"context"
+	"math"
 	"net"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
@@ -25,10 +26,16 @@ func NewRouterWithOptions(router adapter.ConnectionRouterEx, logger logger.Conte
 	}
 	var brutalOptions mux.BrutalOptions
 	if options.Brutal != nil && options.Brutal.Enabled {
+		if options.Brutal.UpMbps <= 0 || options.Brutal.UpMbps > math.MaxInt64/C.MbpsToBps {
+			return nil, E.New("brutal: invalid upload speed")
+		}
+		if options.Brutal.DownMbps <= 0 || options.Brutal.DownMbps > math.MaxInt64/C.MbpsToBps {
+			return nil, E.New("brutal: invalid download speed")
+		}
 		brutalOptions = mux.BrutalOptions{
 			Enabled:    true,
-			SendBPS:    uint64(options.Brutal.UpMbps * C.MbpsToBps),
-			ReceiveBPS: uint64(options.Brutal.DownMbps * C.MbpsToBps),
+			SendBPS:    uint64(options.Brutal.UpMbps) * C.MbpsToBps,
+			ReceiveBPS: uint64(options.Brutal.DownMbps) * C.MbpsToBps,
 		}
 		if brutalOptions.SendBPS < mux.BrutalMinSpeedBPS {
 			return nil, E.New("brutal: invalid upload speed")

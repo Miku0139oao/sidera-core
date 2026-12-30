@@ -320,9 +320,12 @@ func chooseSplitIndexes(serverName *MyServerName, payloadLen int) []int {
 		return nil
 	}
 
+	if strings.HasPrefix(serverName.ServerName, ".") {
+		return nil
+	}
 	labels := strings.Split(serverName.ServerName, ".")
-	if publicSuffix := publicsuffix.List.PublicSuffix(serverName.ServerName); publicSuffix != "" {
-		labelCount := len(labels) - strings.Count(serverName.ServerName, ".")
+	if publicSuffix := publicsuffix.List.PublicSuffix(serverName.ServerName); publicSuffix != "" && publicSuffix != serverName.ServerName {
+		labelCount := len(labels) - (strings.Count(publicSuffix, ".") + 1)
 		if labelCount <= 0 {
 			return nil
 		}

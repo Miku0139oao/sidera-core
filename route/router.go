@@ -173,6 +173,7 @@ func (r *Router) Start(stage adapter.StartStage) error {
 		if len(r.ruleSets) > 0 {
 			monitor.Start("initialize rule-set")
 			startContext = adapter.NewHTTPStartContext()
+			defer startContext.Close()
 			var ruleSetStartGroup task.Group
 			for i, ruleSet := range r.ruleSets {
 				ruleSetInPlace := ruleSet

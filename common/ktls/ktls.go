@@ -33,6 +33,7 @@ type Conn struct {
 	kernelTx        bool
 	kernelRx        bool
 	pendingRxSplice bool
+	retryCount      int
 }
 
 func NewConn(ctx context.Context, logger logger.ContextLogger, conn aTLS.Conn, txOffload, rxOffload bool) (aTLS.Conn, error) {

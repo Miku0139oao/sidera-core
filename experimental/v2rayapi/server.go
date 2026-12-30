@@ -6,7 +6,7 @@ import (
 	"expvar"
 	"net"
 	"net/http"
-	"net/http/pprof"
+	"time"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/experimental"
@@ -113,7 +113,12 @@ func (s *Server) Start(stage adapter.StartStage) error {
 			return err
 		}
 		s.metricsListener = listener
-		s.metricsServer = &http.Server{Addr: s.metricsListen, Handler: s.metricsHandler()}
+		s.metricsServer = &http.Server{
+			Addr:              s.metricsListen,
+			Handler:           s.metricsHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       2 * time.Minute,
+		}
 		s.logger.Info("Xray-compatible metrics server started at ", listener.Addr())
 		go func() {
 			err := s.metricsServer.Serve(listener)
@@ -146,11 +151,6 @@ func (s *Server) StatsService() adapter.ConnectionTracker {
 func (s *Server) metricsHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/debug/vars", s.handleDebugVars)
-	mux.HandleFunc("/debug/pprof/", pprof.Index)
-	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
-	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	return mux
 }
 

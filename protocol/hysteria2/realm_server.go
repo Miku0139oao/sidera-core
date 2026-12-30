@@ -361,6 +361,12 @@ func (s *server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.access.Lock()
+	if sess.closed {
+		s.access.Unlock()
+		render.Status(r, http.StatusNotFound)
+		render.JSON(w, r, render.M{"error": "session_not_found", "message": "session closed"})
+		return
+	}
 	sess.expires = time.Now().Add(sessionTTL)
 	if req.Addresses != nil {
 		sess.addresses = append([]string(nil), req.Addresses...)

@@ -45,6 +45,7 @@ type Transport struct {
 	system          systemResolver
 	serverSet       atomic.Pointer[localServerSet]
 	serverSetAccess sync.Mutex
+	closed          bool
 
 	neighborResolver adapter.NeighborResolver
 	neighborSuffixes []string
@@ -132,7 +133,10 @@ func (t *Transport) Start(stage adapter.StartStage) error {
 }
 
 func (t *Transport) Close() error {
+	t.serverSetAccess.Lock()
+	t.closed = true
 	serverSet := t.serverSet.Swap(nil)
+	t.serverSetAccess.Unlock()
 	if serverSet != nil {
 		serverSet.Close()
 	}

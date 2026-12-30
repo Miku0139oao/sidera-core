@@ -79,13 +79,17 @@ type LinkDomain struct {
 func (t *resolve1Manager) getLink(ifIndex int32) (*TransportLink, *dbus.Error) {
 	link, loaded := t.links[ifIndex]
 	if !loaded {
-		link = &TransportLink{}
-		t.links[ifIndex] = link
 		iif, err := t.network.InterfaceFinder().ByIndex(int(ifIndex))
 		if err != nil {
 			return nil, wrapError(err)
 		}
-		link.iif = iif
+		if iif == nil {
+			return nil, wrapError(E.New("interface not found: ", ifIndex))
+		}
+		link = &TransportLink{iif: iif}
+		t.links[ifIndex] = link
+	} else if link == nil || link.iif == nil {
+		return nil, wrapError(E.New("interface unavailable: ", ifIndex))
 	}
 	return link, nil
 }
@@ -223,7 +227,7 @@ func (t *resolve1Manager) ResolveHostname(sender dbus.Sender, ifIndex int32, hos
 		LookupStrategy: strategy,
 	})
 	if lookupErr != nil {
-		err = wrapError(err)
+		err = wrapError(lookupErr)
 		return
 	}
 	addresses = common.Map(responseAddresses, func(it netip.Addr) Address {
@@ -285,7 +289,7 @@ func (t *resolve1Manager) ResolveAddress(sender dbus.Sender, ifIndex int32, fami
 	metadata.Inbound = t.Tag()
 	response, lookupErr := t.dnsRouter.Exchange(adapter.WithContext(ctx, &metadata), request, adapter.DNSQueryOptions{})
 	if lookupErr != nil {
-		err = wrapError(err)
+		err = wrapError(lookupErr)
 		return
 	}
 	if response.Rcode != mDNS.RcodeSuccess {
@@ -606,8 +610,14 @@ func (t *resolve1Manager) RevertLink(sender dbus.Sender, ifIndex int32) *dbus.Er
 		return wrapError(err)
 	}
 	delete(t.links, ifIndex)
+	t.defaultRouteSequence = common.Filter(t.defaultRouteSequence, func(it int32) bool {
+		return it != ifIndex
+	})
 	t.log(sender, "RevertLink ", link.iif.Name)
-	return t.postUpdate(link)
+	if t.deleteCallback != nil {
+		t.deleteCallback(link)
+	}
+	return nil
 }
 
 // TODO: implement RegisterService, UnregisterService

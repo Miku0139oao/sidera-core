@@ -147,6 +147,7 @@ func (s *CommandServer) Start() error {
 		if err != nil {
 			return E.Cause(err, "listen command server")
 		}
+		_ = os.Chmod(sockPath, 0o600)
 		if sUserID != os.Getuid() {
 			err = os.Chown(sockPath, sUserID, sGroupID)
 			if err != nil {

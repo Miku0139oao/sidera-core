@@ -7,6 +7,7 @@ import (
 	"errors"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -28,6 +29,9 @@ import (
 type Handle struct {
 	device       windows.Handle
 	event        windows.Handle
+	mu           sync.Mutex
+	closed       atomic.Bool
+	ioWG         sync.WaitGroup
 	closing      sync.Once
 	closeErr     error
 	addr         Address
@@ -137,14 +141,29 @@ func (h *Handle) startup(filterBin []byte, filterFlags uint64) error {
 	return nil
 }
 
+func (h *Handle) beginIO() (windows.Handle, windows.Handle, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed.Load() || h.device == 0 || h.event == 0 {
+		return 0, 0, windows.ERROR_OPERATION_ABORTED
+	}
+	h.ioWG.Add(1)
+	return h.device, h.event, nil
+}
+
 // If the handle is closed mid-Recv the error wraps ERROR_OPERATION_ABORTED.
 func (h *Handle) Recv(buf []byte) (int, Address, error) {
 	if len(buf) == 0 {
 		return 0, Address{}, E.New("windivert: recv: zero-length buffer")
 	}
+	device, event, err := h.beginIO()
+	if err != nil {
+		return 0, Address{}, err
+	}
+	defer h.ioWG.Done()
 	h.addr = Address{}
 	in := buildIoctlRecv(&h.addr)
-	n, err := doIoctl(h.device, ioctlRecv, in[:], buf, h.event)
+	n, err := doIoctl(device, ioctlRecv, in[:], buf, event)
 	runtime.KeepAlive(h)
 	if err != nil {
 		return 0, Address{}, err
@@ -213,9 +232,14 @@ func (h *Handle) Send(packet []byte, addr *Address) (int, error) {
 	if addr == nil {
 		return 0, E.New("windivert: send: nil address")
 	}
+	device, event, err := h.beginIO()
+	if err != nil {
+		return 0, err
+	}
+	defer h.ioWG.Done()
 	h.addr = *addr
 	in := buildIoctlSend(&h.addr, addressSize)
-	n, err := doIoctl(h.device, ioctlSend, in[:], packet, h.event)
+	n, err := doIoctl(device, ioctlSend, in[:], packet, event)
 	runtime.KeepAlive(h)
 	if err != nil {
 		return 0, err
@@ -226,6 +250,15 @@ func (h *Handle) Send(packet []byte, addr *Address) (int, error) {
 // Idempotent. Aborts any in-flight I/O on the handle.
 func (h *Handle) Close() error {
 	h.closing.Do(func() {
+		h.mu.Lock()
+		h.closed.Store(true)
+		device := h.device
+		h.mu.Unlock()
+		if device != 0 {
+			_ = windows.CancelIoEx(device, nil)
+		}
+		h.ioWG.Wait()
+		h.mu.Lock()
 		var errs []error
 		if h.device != 0 {
 			err := windows.CloseHandle(h.device)
@@ -241,6 +274,7 @@ func (h *Handle) Close() error {
 			}
 			h.event = 0
 		}
+		h.mu.Unlock()
 		h.closeErr = E.Errors(errs...)
 	})
 	return h.closeErr

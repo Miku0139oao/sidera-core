@@ -478,6 +478,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.Contains(path, "..") || strings.Contains(path, "//") {
+		writeJSONError(w, r, http.StatusBadRequest, "invalid_request_error", "invalid request path")
+		return
+	}
 	var proxyPath string
 	if s.isAPIKeyMode() {
 		proxyPath = path
@@ -507,7 +511,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var ok bool
 		username, ok = s.userManager.Authenticate(clientToken)
 		if !ok {
-			s.logger.Warn("authentication failed for request from ", r.RemoteAddr, ": unknown key: ", clientToken)
+			s.logger.Warn("authentication failed for request from ", r.RemoteAddr, ": unknown key")
 			writeJSONError(w, r, http.StatusUnauthorized, "authentication_error", "invalid api key")
 			return
 		}

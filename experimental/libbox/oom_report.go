@@ -82,7 +82,7 @@ func (r *oomReporter) WriteReport(memoryUsage uint64) error {
 		draftInfo = nil
 	}
 	reportsDir := filepath.Join(sWorkingPath, "oom_reports")
-	err = os.MkdirAll(reportsDir, 0o777)
+	err = os.MkdirAll(reportsDir, 0o700)
 	if err != nil {
 		return err
 	}

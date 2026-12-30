@@ -181,12 +181,12 @@ func (i *Service) onNetworkUpdate() {
 		iif, err := i.network.InterfaceFinder().ByIndex(int(ifIndex))
 		if err != nil || iif != link.iif {
 			deleteIfIndex = append(deleteIfIndex, int(ifIndex))
-		}
-		i.defaultRouteSequence = common.Filter(i.defaultRouteSequence, func(it int32) bool {
-			return it != ifIndex
-		})
-		if i.deleteCallback != nil {
-			i.deleteCallback(link)
+			i.defaultRouteSequence = common.Filter(i.defaultRouteSequence, func(it int32) bool {
+				return it != ifIndex
+			})
+			if i.deleteCallback != nil {
+				i.deleteCallback(link)
+			}
 		}
 	}
 	for _, ifIndex := range deleteIfIndex {

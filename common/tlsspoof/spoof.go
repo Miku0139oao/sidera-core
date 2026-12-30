@@ -2,6 +2,8 @@ package tlsspoof
 
 import (
 	"net"
+	"sync"
+	"sync/atomic"
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -84,7 +86,16 @@ type Conn struct {
 	net.Conn
 	spoofer   rawSpoofer
 	fakeHello []byte
-	injected  bool
+	injected  atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (c *Conn) closeSpoofer() error {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.spoofer.Close()
+	})
+	return c.closeErr
 }
 
 func NewConn(conn net.Conn, method Method, fakeSNI string) (*Conn, error) {
@@ -113,11 +124,11 @@ func newConn(conn net.Conn, spoofer rawSpoofer, fakeSNI string) (*Conn, error) {
 }
 
 func (c *Conn) Write(b []byte) (n int, err error) {
-	if c.injected {
+	if c.injected.Load() {
 		return c.Conn.Write(b)
 	}
 	defer func() {
-		closeErr := c.spoofer.Close()
+		closeErr := c.closeSpoofer()
 		if err == nil && closeErr != nil {
 			err = E.Cause(closeErr, "tls_spoof: close spoofer")
 		}
@@ -126,12 +137,12 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 	if err != nil {
 		return 0, E.Cause(err, "tls_spoof: inject")
 	}
-	c.injected = true
+	c.injected.Store(true)
 	return c.Conn.Write(b)
 }
 
 func (c *Conn) Close() error {
-	return E.Append(c.Conn.Close(), c.spoofer.Close(), func(e error) error {
+	return E.Append(c.Conn.Close(), c.closeSpoofer(), func(e error) error {
 		return E.Cause(e, "tls_spoof: close spoofer")
 	})
 }
@@ -141,7 +152,7 @@ func (c *Conn) ReaderReplaceable() bool {
 }
 
 func (c *Conn) WriterReplaceable() bool {
-	return c.injected
+	return c.injected.Load()
 }
 
 func (c *Conn) Upstream() any {

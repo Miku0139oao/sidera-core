@@ -2,6 +2,7 @@ package local
 
 import (
 	"context"
+	"net"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	C "github.com/Miku0139oao/sidera-core/constant"
@@ -25,14 +26,20 @@ func (s *localServerSet) Close() {
 }
 
 func (t *Transport) serverSetFor(systemConfig *dnsConfig) (*localServerSet, error) {
+	if systemConfig == nil {
+		return nil, E.New("missing system DNS configuration")
+	}
 	serverSet := t.serverSet.Load()
-	if serverSet != nil && serverSet.config == systemConfig {
+	if serverSet != nil && (serverSet.config == systemConfig || dnsConfigEqual(serverSet.config, systemConfig)) {
 		return serverSet, nil
 	}
 	t.serverSetAccess.Lock()
 	defer t.serverSetAccess.Unlock()
+	if t.closed {
+		return nil, net.ErrClosed
+	}
 	serverSet = t.serverSet.Load()
-	if serverSet != nil && serverSet.config == systemConfig {
+	if serverSet != nil && (serverSet.config == systemConfig || dnsConfigEqual(serverSet.config, systemConfig)) {
 		return serverSet, nil
 	}
 	transports := make([]adapter.DNSTransport, 0, len(systemConfig.servers))

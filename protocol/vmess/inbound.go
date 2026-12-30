@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/adapter/inbound"
@@ -218,16 +219,36 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		}
 		conn = tlsConn
 	}
+	if err := conn.SetReadDeadline(time.Now().Add(C.TCPTimeout)); err != nil && !E.IsClosed(err) {
+		h.logger.DebugContext(ctx, "set handshake read deadline: ", err)
+	}
+	guard := &vmessReadGuard{release: h.serviceAccess.RUnlock}
+	ctx = context.WithValue(ctx, vmessReadGuardKey{}, guard)
 	h.serviceAccess.RLock()
 	err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
-	h.serviceAccess.RUnlock()
+	guard.Release()
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
 	}
 }
 
+type vmessReadGuardKey struct{}
+
+type vmessReadGuard struct {
+	once    sync.Once
+	release func()
+}
+
+func (g *vmessReadGuard) Release() {
+	g.once.Do(g.release)
+}
+
 func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	if guard, ok := ctx.Value(vmessReadGuardKey{}).(*vmessReadGuard); ok {
+		guard.Release()
+	}
+	_ = conn.SetReadDeadline(time.Time{})
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
 	userID, loaded := auth.UserFromContext[string](ctx)

@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	"github.com/Miku0139oao/sidera-core/log"
 	"github.com/Miku0139oao/sidera-core/option"
@@ -24,7 +25,7 @@ func startDebugHTTPServer(logger log.Logger, options option.DebugOptions) (*http
 	}
 	r := chi.NewMux()
 	r.Route("/debug", func(r chi.Router) {
-		r.Get("/gc", func(writer http.ResponseWriter, request *http.Request) {
+		r.Post("/gc", func(writer http.ResponseWriter, request *http.Request) {
 			writer.WriteHeader(http.StatusNoContent)
 			go debug.FreeOSMemory()
 		})
@@ -59,8 +60,10 @@ func startDebugHTTPServer(logger log.Logger, options option.DebugOptions) (*http
 		})
 	})
 	server := &http.Server{
-		Addr:    options.Listen,
-		Handler: r,
+		Addr:              options.Listen,
+		Handler:           r,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 	listener, err := net.Listen("tcp", options.Listen)
 	if err != nil {

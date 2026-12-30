@@ -35,7 +35,9 @@ func (m *FakeIPMetadata) UnmarshalBinary(data []byte) error {
 	reader := bytes.NewReader(data)
 	for _, unmarshaler := range []encoding.BinaryUnmarshaler{&m.Inet4Range, &m.Inet6Range, &m.Inet4Current, &m.Inet6Current} {
 		var length uint16
-		common.Must(binary.Read(reader, binary.BigEndian, &length))
+		if err := binary.Read(reader, binary.BigEndian, &length); err != nil {
+			return err
+		}
 		element := make([]byte, length)
 		_, err := io.ReadFull(reader, element)
 		if err != nil {

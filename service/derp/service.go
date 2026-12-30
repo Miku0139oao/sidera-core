@@ -595,7 +595,7 @@ func readDERPConfig(ctx context.Context, path string) (*derpConfig, error) {
 
 func writeNewDERPConfig(ctx context.Context, path string) (*derpConfig, error) {
 	newKey := key.NewNode()
-	err := filemanager.MkdirAll(ctx, filepath.Dir(path), 0o777)
+	err := filemanager.MkdirAll(ctx, filepath.Dir(path), 0o700)
 	if err != nil {
 		return nil, err
 	}
@@ -606,7 +606,7 @@ func writeNewDERPConfig(ctx context.Context, path string) (*derpConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	err = filemanager.WriteFile(ctx, path, content, 0o644)
+	err = filemanager.WriteFile(ctx, path, content, 0o600)
 	if err != nil {
 		return nil, err
 	}
