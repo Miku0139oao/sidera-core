@@ -212,7 +212,7 @@ func (scheme fecScheme) recoverSources(sources [][]byte, repairs map[uint32][]by
 		}
 		var wg sync.WaitGroup
 		wg.Add(workers)
-		for w := 0; w < workers; w++ {
+		for w := range workers {
 			go func(w int) {
 				defer wg.Done()
 				for j := start + w; j < end; j += workers {
@@ -225,7 +225,7 @@ func (scheme fecScheme) recoverSources(sources [][]byte, repairs map[uint32][]by
 	if scheme == streamFEC {
 		compute(0, pre)
 	} else {
-		for j := 0; j < pre; j++ {
+		for j := range pre {
 			job := &todo[j]
 			row := slab[j*stride : (j+1)*stride : (j+1)*stride]
 			copy(row[missing:], job.coded)

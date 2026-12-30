@@ -100,14 +100,7 @@ func (c *Client) deliver(f streamFrame) {
 			break
 		}
 		c.ackSeq = f.id
-		every := int(f.value)
-		if every < 1 {
-			every = 1
-		}
-		if every > maxAckEvery {
-			every = maxAckEvery
-		}
-		c.ackEvery = every
+		c.ackEvery = min(max(int(f.value), 1), maxAckEvery)
 		if f.offset >= uint64(maxAckDelay/time.Microsecond) {
 			c.ackDelay = maxAckDelay
 		} else {
@@ -352,10 +345,7 @@ func (s *stream) Write(b []byte) (int, error) {
 			}
 			continue
 		}
-		n := len(b)
-		if n > c.budget-64 {
-			n = c.budget - 64
-		}
+		n := min(len(b), c.budget-64)
 		if left := s.limit - s.sent; uint64(n) > left {
 			n = int(left)
 		}

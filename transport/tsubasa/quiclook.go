@@ -410,7 +410,7 @@ func openQuicInitialPacket(keys *quicInitialKeys, raw []byte, largest *int64) (p
 	copy(header, raw[:info.pnOff])
 	header[0] = first
 	var low uint64
-	for j := 0; j < pnLen; j++ {
+	for j := range pnLen {
 		plain := raw[info.pnOff+j] ^ mask[1+j]
 		header[info.pnOff+j] = plain
 		low = low<<8 | uint64(plain)

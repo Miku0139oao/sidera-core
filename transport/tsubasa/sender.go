@@ -194,10 +194,7 @@ func (s *sender) enterRecovery(now time.Time) {
 		w = 1
 	}
 	s.wmax = w
-	nw := max(int(w*lossBeta), minSendWindow)
-	if nw > s.window {
-		nw = s.window
-	}
+	nw := min(max(int(w*lossBeta), minSendWindow), s.window)
 	s.window, s.ssthresh = nw, nw
 	s.recovery = s.next - 1
 	s.cubicEpoch = now
@@ -269,13 +266,7 @@ func (s *sender) sampleRTT(sample time.Duration, now time.Time) {
 		s.jitter = (3*s.jitter + (s.rtt - sample).Abs()) / 4
 		s.rtt = (7*s.rtt + sample) / 8
 	}
-	s.rto = s.rtt + 4*s.jitter
-	if s.rto < 100*time.Millisecond {
-		s.rto = 100 * time.Millisecond
-	}
-	if s.rto > 3*time.Second {
-		s.rto = 3 * time.Second
-	}
+	s.rto = min(max(s.rtt+4*s.jitter, 100*time.Millisecond), 3*time.Second)
 	if s.minRTT == 0 || sample < s.minRTT {
 		s.minRTT, s.minRTTAt = sample, now
 	} else if now.Sub(s.minRTTAt) > minRTTMemory {
@@ -450,10 +441,7 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 	s.lossAt = now
 	// 仅在最早缺口附近补发超时候选。累计 ACK 不前进时不向后扫描，
 	// 已补发的候选只有成为队首后才能再次重传。
-	n := len(s.pending)
-	if n > retryBatch {
-		n = retryBatch
-	}
+	n := min(len(s.pending), retryBatch)
 	if s.acked < head.pn {
 		n = 1
 	}
