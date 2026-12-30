@@ -107,10 +107,7 @@ func (h *tlsLookHandshake) receive(seg []byte) (*sessionKeys, error) {
 			return nil, nil
 		}
 		avail := len(rest) - 5
-		take := sz
-		if take > avail {
-			take = avail
-		}
+		take := min(sz, avail)
 		rbody := rest[5 : 5+take]
 		if typ == tlsRecAppData && len(rbody) >= echNonceLen+28 {
 			sess, _, err := h.hybrid.finish(ephS, ct, rbody[:echNonceLen], rbody[echNonceLen:])

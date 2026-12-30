@@ -465,7 +465,7 @@ func (s *quicFrameScan) skipVarintBytes() bool {
 func (s *quicFrameScan) skipAck(ecn bool) bool {
 	var ranges uint64
 	// largest_acked、ack_delay、ack_range_count
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		v, ok := s.varint()
 		if !ok {
 			return false
@@ -478,13 +478,13 @@ func (s *quicFrameScan) skipAck(ecn bool) bool {
 		}
 	}
 	// first_ack_range 加每段 range 的 gap/range 兩欄
-	for i := uint64(0); i < 1+2*ranges; i++ {
+	for range 1 + 2*ranges {
 		if _, ok := s.varint(); !ok {
 			return false
 		}
 	}
 	if ecn {
-		for i := 0; i < 3; i++ {
+		for range 3 {
 			if _, ok := s.varint(); !ok {
 				return false
 			}
@@ -559,7 +559,7 @@ func parseServerHandshakePacket(hp cipher.Block, raw []byte) (payload []byte, ok
 	// 的低 4 bits，packet number 各 byte 依序對應 mask[1..4]。
 	var plain [5]byte
 	plain[0] = raw[0] ^ (mask[0] & 0x0f)
-	for j := 0; j < 4; j++ {
+	for j := range 4 {
 		plain[j+1] = raw[info.pnOff+j] ^ mask[j+1]
 	}
 	// 低 2 bits 為 3 表示 4-byte PN；回覆端固定以 PN 0 送出。
