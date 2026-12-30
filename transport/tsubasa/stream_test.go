@@ -93,6 +93,53 @@ func TestStreamOpenBackpressure(t *testing.T) {
 	}
 }
 
+func TestAckFrequencyFrame(t *testing.T) {
+	c, _ := testPacketConn(t)
+	if got := c.ackThreshold(); got != defaultAckEvery {
+		t.Fatalf("default ack threshold %d", got)
+	}
+	c.deliver(streamFrame{kind: frameAckFrequency, id: 1, value: 3, offset: 2500})
+	if c.ackEvery != 3 || c.ackDelay != 2500*time.Microsecond {
+		t.Fatalf("ack frequency %d/%v", c.ackEvery, c.ackDelay)
+	}
+	c.deliver(streamFrame{kind: frameAckFrequency, id: 2, value: 0, offset: 1 << 40})
+	if c.ackEvery != 1 || c.ackDelay != maxAckDelay {
+		t.Fatalf("upper clamped ack frequency %d/%v", c.ackEvery, c.ackDelay)
+	}
+	c.deliver(streamFrame{kind: frameAckFrequency, id: 3, value: 99, offset: 0})
+	if c.ackEvery != maxAckEvery || c.ackDelay != 0 {
+		t.Fatalf("lower clamped ack frequency %d/%v", c.ackEvery, c.ackDelay)
+	}
+	c.deliver(streamFrame{kind: frameAckFrequency, id: 2, value: 1, offset: 999})
+	if c.ackEvery != maxAckEvery || c.ackDelay != 0 {
+		t.Fatalf("stale ack frequency applied %d/%v", c.ackEvery, c.ackDelay)
+	}
+}
+
+func TestEmitPacingSkipsReportPacket(t *testing.T) {
+	c := &Client{budget: 1200, done: make(chan struct{}), wake: make(chan struct{}), out: make(chan outgoing, 4)}
+	c.sender.init()
+	now := time.Now()
+	c.sender.paceGap = time.Millisecond
+	c.sender.paceNext = now
+	// sendAck 的纯报告/回执包（own 首字节 0）不经过 stream.Write 的节流等待，
+	// 不能占用节奏额度，否则下载时 ACK 会一路推高 paceNext。
+	if err := c.emit([]byte{0, frameTally}); err != nil {
+		t.Fatal(err)
+	}
+	if !c.sender.paceNext.Equal(now) {
+		t.Fatalf("report-only emit advanced pacing to %v", c.sender.paceNext.Sub(now))
+	}
+	if err := c.emit([]byte{1, framePing}); err != nil {
+		t.Fatal(err)
+	}
+	// paceAccount 以 emit 内的当前时刻记账；调度延迟超过 paceCredit（2ms）时
+	// 从当前时刻减 paceCredit 起算，所以按区间断言，不依赖 <2ms 的墙钟。
+	if done := time.Now(); c.sender.paceNext.Before(now.Add(time.Millisecond)) || c.sender.paceNext.After(done.Add(time.Millisecond)) {
+		t.Fatalf("data emit pacing advance %v", c.sender.paceNext.Sub(now))
+	}
+}
+
 func TestStreamAckIncludesPathReport(t *testing.T) {
 	c, _ := testPacketConn(t)
 	c.paths = []net.Conn{nil, nil}
@@ -111,5 +158,87 @@ func TestStreamAckIncludesPathReport(t *testing.T) {
 	if len(fields) != 41 || fields[0] != 1 || fields[1] != 37 || fields[2] != 1 ||
 		binary.BigEndian.Uint64(fields[3:]) != 31 || binary.BigEndian.Uint16(fields[39:]) != 39 {
 		t.Fatalf("wrong report %x", fields)
+	}
+}
+
+func TestMaintenanceReportsSettledAtDeadline(t *testing.T) {
+	c := &Client{budget: 1200, done: make(chan struct{}), wake: make(chan struct{}), out: make(chan outgoing, 8)}
+	c.sender.init()
+	base := time.Now()
+	// 与 TestReceiverSettlesAtDeadline 相同的到达序列：pn 3 先到、pn 2 迟到
+	// 20ms，pn 5 丢失。等待期满后不再有新包触发回执，maintenance 的定时器
+	// 须按时把缺口判丢并发出报告，对端才不会把 pn 5 当成仍在途中。
+	ping := func(pn uint64, at time.Time) {
+		c.receiver.accept(0, pn, pn-1, []streamFrame{{kind: framePing}}, nil, at, func(streamFrame) {})
+	}
+	ping(1, base)
+	c.receiver.report(base, 0)
+	ping(3, base.Add(10*time.Millisecond))
+	ping(2, base.Add(30*time.Millisecond))
+	ping(4, base.Add(31*time.Millisecond))
+	ping(6, base.Add(32*time.Millisecond))
+	c.lastRecv = time.Now()
+	go c.maintenance()
+	defer close(c.done)
+	check := func(p outgoing) {
+		t.Helper()
+		if p.path != 0 || p.frame[0] != 0x0f {
+			t.Fatalf("path %d frame %x", p.path, p.frame[0])
+		}
+		n := int(binary.BigEndian.Uint16(p.frame[1:]))
+		_, _, frames, _, err := parseStreamPacket(p.frame[7 : 7+n])
+		if err != nil || len(frames) != 1 || frames[0].kind != frameTally {
+			t.Fatalf("frames %+v err %v", frames, err)
+		}
+		if a := frames[0].tally; a == nil || a.largest != 6 || a.next != 5 || a.settled != 7 {
+			t.Fatalf("unexpected tally %+v", a)
+		}
+	}
+	select {
+	case p := <-c.out:
+		check(p)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no report at reorder deadline")
+	}
+	// 之后没有新包到达：同一份报告按 reportGap 再重发两次，丢一份也有兜底。
+	for i := 0; i < settleRepeats; i++ {
+		select {
+		case p := <-c.out:
+			check(p)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing repeat %d of deadline report", i+1)
+		}
+	}
+	select {
+	case p := <-c.out:
+		t.Fatalf("unexpected extra packet %x", p.frame)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestRoundTripFallsBackToInitial(t *testing.T) {
+	c := &Client{}
+	c.sender.init()
+	if c.roundTrip() != initialRTT {
+		t.Fatalf("unsampled round trip %v, want initial %v", c.roundTrip(), initialRTT)
+	}
+	c.sender.rtt = 40 * time.Millisecond
+	if c.roundTrip() != 40*time.Millisecond {
+		t.Fatalf("sampled round trip %v", c.roundTrip())
+	}
+}
+
+func TestReportGapMatchesRoundTripSixteenth(t *testing.T) {
+	c := &Client{}
+	if got, want := c.reportGap(), initialRTT/16; got != want {
+		t.Fatalf("default reportGap = %v, want %v", got, want)
+	}
+	c.sender.rtt = 10 * time.Millisecond
+	if got := c.reportGap(); got != 2*time.Millisecond {
+		t.Fatalf("low reportGap = %v, want 2ms", got)
+	}
+	c.sender.rtt = time.Second
+	if got := c.reportGap(); got != 20*time.Millisecond {
+		t.Fatalf("high reportGap = %v, want 20ms", got)
 	}
 }

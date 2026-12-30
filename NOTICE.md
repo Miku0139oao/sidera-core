@@ -22,8 +22,9 @@ and that directory in addition to the project `LICENSE`.
 
 Other third-party dependencies remain under their respective licenses.
 
-The Tsubasa v2 client transport under `transport/tsubasa/` is adapted from
-MetaCubeX/mihomo pull request #3684
-(https://github.com/MetaCubeX/mihomo/pull/3684, GPL-3.0), which implements the
-Tsubasa wire protocol described at
-https://github.com/AFK-in-RL/tsubasa/blob/v1.312.25/PROTOCOL.md.
+The Tsubasa v2 client transport under `transport/tsubasa/` is ported from
+Miku0139oao/aster-core (https://github.com/Miku0139oao/aster-core, GPL-3.0),
+which independently implements the Tsubasa wire protocol described in
+`PROTOCOL.md` (https://github.com/AFK-in-RL/tsubasa/blob/v1.310.34/PROTOCOL.md).
+The `packet.go` and `packet_test.go` files keep Sidera Core's `sing` packet
+connection integration.

@@ -21,8 +21,8 @@ const (
 )
 
 type stream struct {
-	c      *Client
-	id     uint64
+	c   *Client
+	id  uint64
 	udp    *packetConn
 	dst    net.Addr
 	udpKey string
@@ -94,6 +94,25 @@ func (c *Client) openLocked(addr string) (*stream, error) {
 func (c *Client) deliver(f streamFrame) {
 	s := c.flows[f.id]
 	switch f.kind {
+	case frameAckFrequency:
+		// 序号只增不减：乱序到达的旧请求不能覆盖较新的阈值。
+		if f.id <= c.ackSeq {
+			break
+		}
+		c.ackSeq = f.id
+		every := int(f.value)
+		if every < 1 {
+			every = 1
+		}
+		if every > maxAckEvery {
+			every = maxAckEvery
+		}
+		c.ackEvery = every
+		if f.offset >= uint64(maxAckDelay/time.Microsecond) {
+			c.ackDelay = maxAckDelay
+		} else {
+			c.ackDelay = time.Duration(f.offset) * time.Microsecond
+		}
 	case frameWindows:
 		c.initialMax = f.id
 		if !c.connLimitSet {
@@ -327,7 +346,16 @@ func (s *stream) Write(b []byte) (int, error) {
 			}
 			continue
 		}
-		n := min(len(b), c.budget-64)
+		if wait := c.sender.paceWait(time.Now()); wait > 0 {
+			if err := c.waitPace(wait, timeout); err != nil {
+				return written, err
+			}
+			continue
+		}
+		n := len(b)
+		if n > c.budget-64 {
+			n = c.budget - 64
+		}
 		if left := s.limit - s.sent; uint64(n) > left {
 			n = int(left)
 		}

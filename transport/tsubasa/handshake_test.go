@@ -63,8 +63,10 @@ func TestSessionConcurrentPackets(t *testing.T) {
 	s.phase = phaseBit
 	frame := []byte{0x0f, 0, 0, 0, 0, 0, 1}
 	var wg sync.WaitGroup
-	for range 64 {
-		wg.Go(func() {
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
 			packet, err := s.seal(15, frame)
 			if err != nil {
 				t.Error(err)
@@ -77,7 +79,7 @@ func TestSessionConcurrentPackets(t *testing.T) {
 			if err != nil || path != 15 || counter>>56 != 0x8f || counter&(numberLimit-1) >= 64 || !bytes.Equal(got, frame) {
 				t.Errorf("bad path %d, counter %x or payload: %v", path, counter, err)
 			}
-		})
+		}()
 	}
 	wg.Wait()
 }
@@ -110,9 +112,18 @@ func TestSessionKEMPhase(t *testing.T) {
 }
 
 func TestHandshakeCapabilities(t *testing.T) {
+	if _, _, err := parseResponse([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}); err == nil {
+		t.Fatal("accepted a short response body")
+	}
 	body := make([]byte, 12)
+	now := time.Now()
+	binary.BigEndian.PutUint64(body, uint64(now.Add(-2*time.Minute-time.Second).Unix()))
 	binary.BigEndian.PutUint32(body[8:], 7)
 	body = append(body, 1, 1, 2, 99, 1, 7, 2, 1, 0xff, 0)
+	if _, _, err := parseResponse(body); err == nil {
+		t.Fatal("accepted a stale response timestamp")
+	}
+	binary.BigEndian.PutUint64(body, uint64(now.Unix()))
 	id, caps, err := parseResponse(body)
 	if err != nil || id != 7 || caps != clientCaps {
 		t.Fatalf("session %d, caps %x: %v", id, caps, err)
