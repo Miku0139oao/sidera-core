@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -47,15 +48,10 @@ func (cfg *Config) DialTargets(ctx context.Context, targets []string, dial func(
 	if len(targets) == 0 || cfg.Paths < 1 || cfg.Paths > 16 {
 		return nil, errors.New("tsubasa: invalid client configuration")
 	}
-	for _, t := range targets {
-		if t == "" {
-			return nil, errors.New("tsubasa: empty target address")
-		}
+	if slices.Contains(targets, "") {
+		return nil, errors.New("tsubasa: empty target address")
 	}
-	npaths := cfg.Paths
-	if len(targets) > npaths {
-		npaths = len(targets)
-	}
+	npaths := max(cfg.Paths, len(targets))
 	if npaths > 16 {
 		return nil, errors.New("tsubasa: too many paths")
 	}
@@ -245,7 +241,8 @@ func (cfg *Config) dialWith(ctx context.Context, npaths int, targets []string, d
 	var look lookShaper
 	var first, joined []net.Conn
 	var err error
-	if cfg.Look == "quic" {
+	switch cfg.Look {
+	case "quic":
 		first, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (*sessionKeys, error) {
 			return lookQuicHandshakeCaps(actx, conn, cfg.psk, cfg.LookName, nil, clientCaps)
 		})
@@ -262,7 +259,7 @@ func (cfg *Config) dialWith(ctx context.Context, npaths int, targets []string, d
 		if err != nil {
 			return nil, err
 		}
-	} else if cfg.Look == "tls" {
+	case "tls":
 		var tlsLook *lookTLSState
 		first, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (k *sessionKeys, e error) {
 			k, tlsLook, e = lookTLSHandshakeCaps(actx, conn, cfg.psk, cfg.LookName, nil, clientCaps)
@@ -278,7 +275,7 @@ func (cfg *Config) dialWith(ctx context.Context, npaths int, targets []string, d
 		}
 		paths = joined
 		look = tlsLook
-	} else {
+	default:
 		first, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (*sessionKeys, error) {
 			return handshake(actx, conn, cfg.psk, cfg.Obfs, cfg.ObfsPrefix)
 		})
@@ -856,10 +853,7 @@ func (c *Client) appendReport(b []byte, path byte, now time.Time) []byte {
 	for _, v := range []uint64{s.highest, s.packets, s.bytes, uint64(s.arrived.UnixMicro())} {
 		b = binary.BigEndian.AppendUint64(b, v)
 	}
-	held := now.Sub(s.arrived).Microseconds()
-	if held < 0 {
-		held = 0
-	}
+	held := max(now.Sub(s.arrived).Microseconds(), 0)
 	b = binary.BigEndian.AppendUint32(b, uint32(held))
 	s.dirty, s.reported = false, now
 	return binary.BigEndian.AppendUint16(b, 39)

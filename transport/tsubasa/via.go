@@ -267,7 +267,8 @@ func dialVia(ctx context.Context, cfg *Config, paths []net.Conn, psk, hopPSK []b
 	var keys *sessionKeys
 	var look lookShaper
 	var err error
-	if cfg.Look == "quic" {
+	switch cfg.Look {
+	case "quic":
 		paths, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (*sessionKeys, error) {
 			return lookQuicHandshakeCaps(actx, conn, hopPSK, cfg.LookName, nil, outerCaps)
 		})
@@ -282,7 +283,7 @@ func dialVia(ctx context.Context, cfg *Config, paths []net.Conn, psk, hopPSK []b
 		if err != nil {
 			return nil, err
 		}
-	} else if cfg.Look == "tls" {
+	case "tls":
 		var tlsLook *lookTLSState
 		paths, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (k *sessionKeys, e error) {
 			k, tlsLook, e = lookTLSHandshakeCaps(actx, conn, hopPSK, cfg.LookName, nil, outerCaps)
@@ -296,7 +297,7 @@ func dialVia(ctx context.Context, cfg *Config, paths []net.Conn, psk, hopPSK []b
 			return nil, err
 		}
 		look = tlsLook
-	} else {
+	default:
 		paths, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (*sessionKeys, error) {
 			return handshakeWithCaps(actx, conn, hopPSK, cfg.Obfs, cfg.ObfsPrefix, outerCaps)
 		})

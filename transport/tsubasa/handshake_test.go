@@ -63,10 +63,8 @@ func TestSessionConcurrentPackets(t *testing.T) {
 	s.phase = phaseBit
 	frame := []byte{0x0f, 0, 0, 0, 0, 0, 1}
 	var wg sync.WaitGroup
-	for i := 0; i < 64; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 64 {
+		wg.Go(func() {
 			packet, err := s.seal(15, frame)
 			if err != nil {
 				t.Error(err)
@@ -79,7 +77,7 @@ func TestSessionConcurrentPackets(t *testing.T) {
 			if err != nil || path != 15 || counter>>56 != 0x8f || counter&(numberLimit-1) >= 64 || !bytes.Equal(got, frame) {
 				t.Errorf("bad path %d, counter %x or payload: %v", path, counter, err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

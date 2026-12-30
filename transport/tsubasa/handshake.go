@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/sagernet/wireguard-go/replay"
+
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/hkdf"
 )
@@ -163,10 +164,6 @@ func handshakeSize() (int, error) {
 		return 0, err
 	}
 	return 128 + int(n.Int64()), nil
-}
-
-func makeInit(psk []byte, key *ecdh.PrivateKey) ([]byte, error) {
-	return makeInitWithCaps(psk, key, clientCaps)
 }
 
 func makeInitWithCaps(psk []byte, key *ecdh.PrivateKey, caps uint64) ([]byte, error) {

@@ -811,12 +811,6 @@ func (q *quicLookHandshake) openServerReply(keyShare []byte) (*sessionKeys, erro
 	return nil, nil
 }
 
-// lookQuicHandshake runs the QUIC look handshake over conn and returns the
-// session keys. path, when non-nil, opens a further path of session sid.
-func lookQuicHandshake(ctx context.Context, conn net.Conn, psk []byte, serverName string, path *pathJoin) (*sessionKeys, error) {
-	return lookQuicHandshakeCaps(ctx, conn, psk, serverName, path, clientCaps)
-}
-
 func lookQuicHandshakeCaps(ctx context.Context, conn net.Conn, psk []byte, serverName string, path *pathJoin, announce uint64) (_ *sessionKeys, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

@@ -21,8 +21,8 @@ const (
 )
 
 type stream struct {
-	c   *Client
-	id  uint64
+	c      *Client
+	id     uint64
 	udp    *packetConn
 	dst    net.Addr
 	udpKey string

@@ -31,8 +31,8 @@ func init() {
 			}
 		}
 	}
-	for c := 0; c < 256; c++ {
-		for n := 0; n < 16; n++ {
+	for c := range 256 {
+		for n := range 16 {
 			fecNibbleLo[c][n] = fecMul[c][n]
 			fecNibbleHi[c][n] = fecMul[c][n<<4]
 		}
@@ -167,10 +167,7 @@ func (scheme fecScheme) recoverSources(sources [][]byte, repairs map[uint32][]by
 		coeff := buf[:len(sources)]
 		for i := 0; i < len(coeff); {
 			state := streamCoefficients(uint64(seed) + uint64(i>>3) + 1)
-			end := i + 8
-			if end > len(coeff) {
-				end = len(coeff)
-			}
+			end := min(i+8, len(coeff))
 			for ; i < end; i++ {
 				c := byte(state)
 				state >>= 8
@@ -193,10 +190,7 @@ func (scheme fecScheme) recoverSources(sources [][]byte, repairs map[uint32][]by
 	}
 	// 每行的已知源消去彼此独立（只读 sources 和各自的 coded，写各自缓冲）。
 	// 缺包多的条带占满重建 CPU，先并行计算足够的候选行，消元再用它们取主元。
-	pre := missing
-	if pre > len(todo) {
-		pre = len(todo)
-	}
+	pre := min(missing, len(todo))
 	stride := missing + width
 	// 候选行放在同一块缓冲里，一次分配，也便于并行写不同区段。
 	slab := make([]byte, pre*stride)
@@ -208,13 +202,7 @@ func (scheme fecScheme) recoverSources(sources [][]byte, repairs map[uint32][]by
 			fillRow(row, job.seed)
 			job.row = row
 		}
-		workers := runtime.GOMAXPROCS(0)
-		if workers > 4 {
-			workers = 4
-		}
-		if workers > end-start {
-			workers = end - start
-		}
+		workers := min(runtime.GOMAXPROCS(0), 4, end-start)
 		// 小规模重建（少数行）顺序做完更快，避免为几十微秒的工作唤醒多个线程。
 		if workers <= 1 || end-start < 4 || int64(end-start)*int64(len(knownList)+len(missingIdx))*int64(width) < 1<<20 {
 			for j := start; j < end; j++ {

@@ -422,7 +422,7 @@ func dialFakeTCP(ctx context.Context, target string, psk []byte, timeout time.Du
 	six := remote.Addr().Is6()
 	var localPort uint16
 	var holdFD int
-	for tries := 0; tries < 32; tries++ {
+	for range 32 {
 		var rb [2]byte
 		if _, err := rand.Read(rb[:]); err != nil {
 			return nil, err

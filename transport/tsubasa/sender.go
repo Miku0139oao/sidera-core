@@ -194,10 +194,7 @@ func (s *sender) enterRecovery(now time.Time) {
 		w = 1
 	}
 	s.wmax = w
-	nw := int(w * lossBeta)
-	if nw < minSendWindow {
-		nw = minSendWindow
-	}
+	nw := max(int(w*lossBeta), minSendWindow)
 	if nw > s.window {
 		nw = s.window
 	}

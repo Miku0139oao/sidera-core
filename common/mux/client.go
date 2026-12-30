@@ -24,10 +24,10 @@ func NewClientWithOptions(dialer N.Dialer, logger logger.Logger, options option.
 	}
 	var brutalOptions mux.BrutalOptions
 	if options.Brutal != nil && options.Brutal.Enabled {
-		if options.Brutal.UpMbps <= 0 || options.Brutal.UpMbps > math.MaxInt64/C.MbpsToBps {
+		if options.Brutal.UpMbps <= 0 || int64(options.Brutal.UpMbps) > math.MaxInt64/C.MbpsToBps {
 			return nil, E.New("brutal: invalid upload speed")
 		}
-		if options.Brutal.DownMbps <= 0 || options.Brutal.DownMbps > math.MaxInt64/C.MbpsToBps {
+		if options.Brutal.DownMbps <= 0 || int64(options.Brutal.DownMbps) > math.MaxInt64/C.MbpsToBps {
 			return nil, E.New("brutal: invalid download speed")
 		}
 		brutalOptions = mux.BrutalOptions{
