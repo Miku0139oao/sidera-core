@@ -140,6 +140,79 @@ func TestServerClientRoundTrip(t *testing.T) {
 	}
 }
 
+func TestServerPacketConnectionDestinationAddress(t *testing.T) {
+	const password = "test-shared-password-12345"
+	const target = "9.9.9.9:53"
+	fromCh := make(chan string, 1)
+	_, addr := startTestServer(t, ServerConfig{
+		Password:   password,
+		MTU:        1452,
+		FEC:        true,
+		ConnWindow: 16 << 20,
+		OnPacket: func(_ context.Context, conn net.PacketConn, dst string, _ net.Addr) {
+			defer conn.Close()
+			if dst != target {
+				return
+			}
+			buf := make([]byte, 2048)
+			for {
+				n, from, err := conn.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				// The inbound packet connection must report the flow target as
+				// the packet address so the router forwards to the destination
+				// instead of sending the datagram back at the client.
+				select {
+				case fromCh <- from.String():
+				default:
+				}
+				_, _ = conn.WriteTo(buf[:n], from)
+			}
+		},
+	})
+	clientCfg := Config{Password: password, Paths: 1, MTU: 1452, FEC: true}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := clientCfg.Dial(ctx, func(_ context.Context) (net.Conn, error) {
+		return net.Dial("udp4", addr)
+	})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	pconn, err := client.ListenPacket()
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer pconn.Close()
+	_ = pconn.SetDeadline(time.Now().Add(5 * time.Second))
+	dst := net.UDPAddrFromAddrPort(netip.MustParseAddrPort(target))
+	want := []byte("packet-destination-address")
+	if _, err = pconn.WriteTo(want, dst); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	buf := make([]byte, 256)
+	n, from, err := pconn.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	if !bytes.Equal(buf[:n], want) {
+		t.Fatalf("echo mismatch: got %q want %q", buf[:n], want)
+	}
+	if from.String() != target {
+		t.Fatalf("reply from %v, want %s", from, target)
+	}
+	select {
+	case got := <-fromCh:
+		if got != target {
+			t.Fatalf("server ReadFrom address %q, want %q", got, target)
+		}
+	default:
+		t.Fatal("server OnPacket did not report the datagram")
+	}
+}
+
 func BenchmarkServerClientDownload(b *testing.B) {
 	const password = "bench-shared-password-12345"
 	const chunkSize = 32 << 10

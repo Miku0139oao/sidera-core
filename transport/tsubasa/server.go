@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/pipe"
 
 	"golang.org/x/crypto/hkdf"
@@ -1410,6 +1411,7 @@ func (s *serverSession) deliverLocked(f streamFrame) {
 				s:             s,
 				id:            f.id,
 				dst:           dst,
+				dstAddr:       M.ParseSocksaddr(dst),
 				done:          make(chan struct{}),
 				input:         make(chan []byte, 64),
 				readDeadline:  pipe.MakeDeadline(),
@@ -1799,17 +1801,23 @@ func (st *serverStream) SetReadDeadline(t time.Time) error  { st.readDeadline.Se
 func (st *serverStream) SetWriteDeadline(t time.Time) error { st.writeDeadline.Set(t); return nil }
 
 type serverPacketConn struct {
-	s     *serverSession
-	id    uint64
-	dst   string
-	done  chan struct{}
-	input chan []byte
+	s       *serverSession
+	id      uint64
+	dst     string
+	dstAddr net.Addr
+	done    chan struct{}
+	input   chan []byte
 
 	readDeadline  pipe.Deadline
 	writeDeadline pipe.Deadline
 	closed        bool
 }
 
+// ReadFrom reports the flow target (not the client address) as the packet
+// address, matching the inbound packet connection contract: the router writes
+// each datagram to the address returned here. Reporting the tunnel source
+// address made the direct outbound send client datagrams back at the client
+// instead of the requested destination.
 func (pc *serverPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	s := pc.s
 	s.mu.Lock()
@@ -1823,10 +1831,7 @@ func (pc *serverPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	case <-timeout:
 		return 0, nil, os.ErrDeadlineExceeded
 	case data := <-pc.input:
-		s.mu.Lock()
-		addr := s.pathAddrs[0]
-		s.mu.Unlock()
-		return copy(p, data), addr, nil
+		return copy(p, data), pc.dstAddr, nil
 	}
 }
 
