@@ -1,0 +1,1379 @@
+package tsubasa
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/ecdh"
+	"crypto/mlkem"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing/common/pipe"
+
+	"golang.org/x/crypto/hkdf"
+)
+
+const (
+	defaultServerMTU          = 1452
+	defaultServerConnWindow   = 16 << 20
+	defaultServerStreamWindow = 8 << 20
+	defaultServerIdleTimeout  = 90 * time.Second
+	defaultServerMaxSessions  = 64
+	serverOutQueueCap         = 2048
+)
+
+var serverFramePool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 1600)
+		return &b
+	},
+}
+
+type ServerConfig struct {
+	Password     string
+	MTU          int
+	FEC          bool
+	Obfs         bool
+	ObfsPrefix   string
+	ConnWindow   uint64
+	StreamWindow uint64
+	IdleTimeout  time.Duration
+	MaxSessions  int
+
+	OnStream func(ctx context.Context, conn net.Conn, target string, source net.Addr)
+	OnPacket func(ctx context.Context, conn net.PacketConn, target string, source net.Addr)
+}
+
+type Server struct {
+	cfg     ServerConfig
+	conn    net.PacketConn
+	psk     []byte
+	mask    packetMask
+	budget  int
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+	closeWG sync.WaitGroup
+
+	mu       sync.RWMutex
+	sessions sync.Map // map[uint32]*serverSession
+	numSess  atomic.Int64
+	closed   bool
+}
+
+func NewServer(ctx context.Context, conn net.PacketConn, cfg ServerConfig) (*Server, error) {
+	if cfg.Password == "" {
+		return nil, errors.New("tsubasa: missing server password")
+	}
+	if conn == nil {
+		return nil, errors.New("tsubasa: missing packet listener")
+	}
+	if cfg.MTU == 0 {
+		cfg.MTU = defaultServerMTU
+	}
+	if cfg.MTU < 1200 || cfg.MTU > 65507 {
+		return nil, errors.New("tsubasa: invalid MTU")
+	}
+	if cfg.ConnWindow == 0 {
+		cfg.ConnWindow = defaultServerConnWindow
+	}
+	if cfg.StreamWindow == 0 {
+		cfg.StreamWindow = defaultServerStreamWindow
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = defaultServerIdleTimeout
+	}
+	if cfg.MaxSessions <= 0 {
+		cfg.MaxSessions = defaultServerMaxSessions
+	}
+	if cfg.ObfsPrefix == "" {
+		cfg.ObfsPrefix = "none"
+	}
+	if cfg.ObfsPrefix != "none" && cfg.ObfsPrefix != "tls" {
+		return nil, errors.New("tsubasa: invalid obfs_prefix")
+	}
+	if cfg.ObfsPrefix == "tls" && !cfg.Obfs {
+		return nil, errors.New("tsubasa: obfs_prefix \"tls\" requires obfs")
+	}
+
+	psk := derivePSK(cfg.Password)
+	var mask packetMask
+	if cfg.Obfs {
+		input := make([]byte, 0, len("tsubasa-obfs-v1\x00")+len(psk))
+		input = append(input, "tsubasa-obfs-v1\x00"...)
+		input = append(input, psk...)
+		key := sha256.Sum256(input)
+		block, err := aes.NewCipher(key[:])
+		if err != nil {
+			return nil, err
+		}
+		mask = packetMask{block: block, tls: cfg.ObfsPrefix == "tls"}
+	}
+
+	budget := cfg.MTU - 28 - 12 - 16 - 7
+	if cfg.Obfs {
+		budget -= 17
+	}
+	if budget < 256 {
+		return nil, errors.New("tsubasa: MTU too small for stream header")
+	}
+
+	sCtx, cancel := context.WithCancel(ctx)
+	s := &Server{
+		cfg:    cfg,
+		conn:   conn,
+		psk:    psk,
+		mask:   mask,
+		budget: budget,
+		ctx:    sCtx,
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	if udp, ok := conn.(interface {
+		SetReadBuffer(int) error
+		SetWriteBuffer(int) error
+	}); ok {
+		for size := 16 << 20; size >= 256<<10; size /= 2 {
+			if udp.SetReadBuffer(size) == nil {
+				break
+			}
+		}
+		for size := 16 << 20; size >= 256<<10; size /= 2 {
+			if udp.SetWriteBuffer(size) == nil {
+				break
+			}
+		}
+	}
+	return s, nil
+}
+
+func (s *Server) Start() {
+	s.closeWG.Add(2)
+	go func() {
+		defer s.closeWG.Done()
+		s.readLoop()
+	}()
+	go func() {
+		defer s.closeWG.Done()
+		s.reapLoop()
+	}()
+}
+
+func (s *Server) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.cancel()
+	close(s.done)
+	var sessions []*serverSession
+	s.sessions.Range(func(k, v any) bool {
+		sessions = append(sessions, v.(*serverSession))
+		s.sessions.Delete(k)
+		s.numSess.Add(-1)
+		return true
+	})
+	s.mu.Unlock()
+	for _, sess := range sessions {
+		sess.shutdown(net.ErrClosed)
+	}
+	err := s.conn.Close()
+	s.closeWG.Wait()
+	return err
+}
+
+func (s *Server) readLoop() {
+	buf := make([]byte, 65535)
+	for {
+		n, addr, err := s.conn.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		if n == 0 {
+			continue
+		}
+		pkt := s.mask.unwrap(buf[:n])
+		if len(pkt) == 0 {
+			continue
+		}
+		s.handleRaw(pkt, addr, time.Now())
+	}
+}
+
+func (s *Server) reapLoop() {
+	t := time.NewTicker(10 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case now := <-t.C:
+			var expired []*serverSession
+			s.sessions.Range(func(k, v any) bool {
+				sess := v.(*serverSession)
+				sess.mu.Lock()
+				last := sess.lastRecv
+				sess.mu.Unlock()
+				if now.Sub(last) > s.cfg.IdleTimeout {
+					expired = append(expired, sess)
+					if s.sessions.CompareAndDelete(k, v) {
+						s.numSess.Add(-1)
+					}
+				}
+				return true
+			})
+			for _, sess := range expired {
+				sess.shutdown(os.ErrDeadlineExceeded)
+			}
+		}
+	}
+}
+
+func (s *Server) handleRaw(pkt []byte, addr net.Addr, now time.Time) {
+	if len(pkt) >= 128 && binary.BigEndian.Uint32(pkt[:4]) == 0 {
+		s.handleInit(pkt, addr, now)
+		return
+	}
+	if len(pkt) < 12+1+16 {
+		return
+	}
+	id := binary.BigEndian.Uint32(pkt[:4])
+	if id == 0 {
+		return
+	}
+	v, ok := s.sessions.Load(id)
+	if !ok {
+		return
+	}
+	v.(*serverSession).handlePacket(pkt, addr, now)
+}
+
+func (s *Server) handleInit(pkt []byte, addr net.Addr, now time.Time) {
+	if len(pkt) < 128 {
+		return
+	}
+	clientPub := pkt[4:36]
+	nonce := pkt[36:48]
+	ciphertext := pkt[48:]
+	aead, err := packetAEAD(s.psk, "tsubasa-handshake-v1|", clientPub)
+	if err != nil {
+		return
+	}
+	body, err := aead.Open(nil, nonce, ciphertext, clientPub)
+	if err != nil || len(body) < 10 {
+		return
+	}
+	ts := int64(binary.BigEndian.Uint64(body[:8]))
+	unixNow := now.Unix()
+	if ts < unixNow-120 || ts > unixNow+120 {
+		return
+	}
+	var versions []byte
+	var offeredCaps uint64
+	for fields := body[8:]; len(fields) > 0 && fields[0] != 0; {
+		if len(fields) < 2 || len(fields) < 2+int(fields[1]) {
+			return
+		}
+		value := fields[2 : 2+int(fields[1])]
+		switch fields[0] {
+		case 1:
+			versions = value
+		case 2:
+			var raw [8]byte
+			copy(raw[:], value)
+			offeredCaps = binary.LittleEndian.Uint64(raw[:])
+		}
+		fields = fields[2+len(value):]
+	}
+	hasV2 := false
+	for _, v := range versions {
+		if v == wireVersion {
+			hasV2 = true
+			break
+		}
+	}
+	if !hasV2 {
+		return
+	}
+	serverCapMask := uint64(capKEM | capStreams | capDatagrams)
+	caps := offeredCaps & serverCapMask
+	if caps&capStreams == 0 {
+		return
+	}
+
+	serverKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return
+	}
+	peerPub, err := ecdh.X25519().NewPublicKey(clientPub)
+	if err != nil {
+		return
+	}
+	shared, err := serverKey.ECDH(peerPub)
+	if err != nil {
+		return
+	}
+
+	var id uint32
+	s.mu.Lock()
+	if s.closed || int(s.numSess.Load()) >= s.cfg.MaxSessions {
+		s.mu.Unlock()
+		return
+	}
+	for range 16 {
+		var rawID [4]byte
+		if _, err := rand.Read(rawID[:]); err != nil {
+			s.mu.Unlock()
+			return
+		}
+		candidate := binary.BigEndian.Uint32(rawID[:])
+		if candidate != 0 {
+			if _, exists := s.sessions.Load(candidate); !exists {
+				id = candidate
+				break
+			}
+		}
+	}
+	if id == 0 {
+		s.mu.Unlock()
+		return
+	}
+
+	serverPub := serverKey.PublicKey().Bytes()
+	transcript := make([]byte, 0, len(clientPub)+len(serverPub)+1)
+	transcript = append(transcript, clientPub...)
+	transcript = append(transcript, serverPub...)
+	respAEAD, err := packetAEAD(s.psk, "tsubasa-handshake-v1|", transcript)
+	if err != nil {
+		s.mu.Unlock()
+		return
+	}
+	prk := hkdf.Extract(sha256.New, shared, s.psk)
+	transcript = append(transcript, wireVersion)
+	initial := &sessionKeys{
+		id:        id,
+		caps:      caps,
+		datagrams: caps&capDatagrams != 0,
+		kemOnly:   caps&capKEM != 0,
+	}
+	initial.recv, err = packetAEAD(prk, "tsubasa key c2s v0|", transcript)
+	if err != nil {
+		s.mu.Unlock()
+		return
+	}
+	initial.send, err = packetAEAD(prk, "tsubasa key s2c v0|", transcript)
+	if err != nil {
+		s.mu.Unlock()
+		return
+	}
+
+	sess := newServerSession(s, id, caps, addr, now)
+	if caps&capKEM != 0 {
+		chain, cerr := expandKey(prk, "tsubasa chain v1|", binary.LittleEndian.AppendUint64(transcript, caps))
+		if cerr != nil {
+			s.mu.Unlock()
+			return
+		}
+		sess.initialKeys = initial
+		sess.kem = &serverKEMState{
+			chain:   chain,
+			parts:   make([][]byte, keyPieces),
+			repairs: make(map[uint32][]byte),
+		}
+	} else {
+		sess.keys = initial
+	}
+	s.sessions.Store(id, sess)
+	s.numSess.Add(1)
+	s.mu.Unlock()
+
+	if sess.keys != nil {
+		sess.start()
+	}
+
+	respSize, err := handshakeSize()
+	if err != nil {
+		return
+	}
+	resp := make([]byte, respSize)
+	copy(resp[:32], serverPub)
+	if _, err := rand.Read(resp[32:44]); err != nil {
+		return
+	}
+	respBody := resp[44 : respSize-respAEAD.Overhead()]
+	binary.BigEndian.PutUint64(respBody[:8], uint64(unixNow))
+	binary.BigEndian.PutUint32(respBody[8:12], id)
+	copy(respBody[12:], []byte{1, 1, wireVersion, 2, 8})
+	binary.LittleEndian.PutUint64(respBody[17:25], caps)
+	sealed := respAEAD.Seal(resp[:44], resp[32:44], respBody, serverPub)
+	wrapped, err := s.mask.wrap(sealed)
+	if err != nil {
+		return
+	}
+	_, _ = s.conn.WriteTo(wrapped, addr)
+}
+
+type serverKEMState struct {
+	chain      []byte
+	parts      [][]byte
+	repairs    map[uint32][]byte
+	have       byte
+	done       bool
+	cipherPart [][]byte
+	pqKeys     *sessionKeys
+}
+
+type serverOutgoing struct {
+	path    byte
+	frame   []byte
+	poolBuf *[]byte
+	addr    net.Addr
+}
+
+type serverSession struct {
+	server *Server
+	id     uint32
+	caps   uint64
+
+	mu          sync.Mutex
+	initialKeys *sessionKeys
+	kem         *serverKEMState
+	keys        *sessionKeys
+	started     bool
+	err         error
+	done        chan struct{}
+	out         chan serverOutgoing
+	wake        chan struct{}
+	closeWG     sync.WaitGroup
+
+	pathAddrs [16]net.Addr
+	token     uint32
+	hasToken  bool
+	lastRecv  time.Time
+
+	sender      sender
+	receiver    receiver
+	pendingAck  int
+	ackSince    time.Time
+	ackSeq      uint64
+	ackEvery    int
+	ackDelay    time.Duration
+	settleAgain int
+	settleAt    time.Time
+
+	flows        map[uint64]*serverStream
+	udpFlows     map[uint64]*serverPacketConn
+	retired      map[uint64]retiredStream
+	sent         uint64
+	connMax      uint64
+	connLimitSet bool
+	consumed     uint64
+	lastCredit   uint64
+}
+
+func newServerSession(srv *Server, id uint32, caps uint64, addr net.Addr, now time.Time) *serverSession {
+	s := &serverSession{
+		server:   srv,
+		id:       id,
+		caps:     caps,
+		done:     make(chan struct{}),
+		out:      make(chan serverOutgoing, serverOutQueueCap),
+		wake:     make(chan struct{}, 1),
+		lastRecv: now,
+		ackEvery: defaultAckEvery,
+		ackDelay: defaultAckDelay,
+		flows:    make(map[uint64]*serverStream),
+		udpFlows: make(map[uint64]*serverPacketConn),
+		connMax:  srv.cfg.ConnWindow,
+	}
+	s.pathAddrs[0] = addr
+	s.sender.init()
+	s.sender.fec = srv.cfg.FEC
+	return s
+}
+
+func (s *serverSession) start() {
+	s.mu.Lock()
+	if s.started || s.err != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.started = true
+	s.closeWG.Add(2)
+	s.mu.Unlock()
+	go func() {
+		defer s.closeWG.Done()
+		s.writeLoop()
+	}()
+	go func() {
+		defer s.closeWG.Done()
+		s.maintenance()
+	}()
+}
+
+func (s *serverSession) announceWindowsLocked() {
+	_ = s.sendFrameLocked(streamFrame{
+		kind:  frameWindows,
+		id:    s.server.cfg.StreamWindow,
+		value: s.server.cfg.ConnWindow,
+	})
+}
+
+func (s *serverSession) handlePacket(pkt []byte, addr net.Addr, now time.Time) {
+	if len(pkt) < 12+1+16 {
+		return
+	}
+	counter := binary.BigEndian.Uint64(pkt[4:12])
+	isPQ := counter&phaseBit != 0
+
+	s.mu.Lock()
+	if s.err != nil {
+		s.mu.Unlock()
+		return
+	}
+	if s.kem != nil && !isPQ {
+		initial := s.initialKeys
+		s.mu.Unlock()
+		path, _, frame, err := initial.open(pkt)
+		if err != nil {
+			return
+		}
+		s.handleKEMFrame(initial, path, frame, addr, now)
+		return
+	}
+	if s.kem != nil && isPQ && s.kem.pqKeys != nil {
+		pqKeys := s.kem.pqKeys
+		s.mu.Unlock()
+		path, c, frame, err := pqKeys.open(pkt)
+		if err != nil {
+			return
+		}
+		s.mu.Lock()
+		if s.err != nil {
+			s.mu.Unlock()
+			return
+		}
+		if s.keys == nil {
+			s.keys = pqKeys
+			s.kem = nil
+			s.initialKeys = nil
+			s.pathAddrs[path] = addr
+			s.lastRecv = now
+			s.mu.Unlock()
+			s.start()
+			s.mu.Lock()
+			if s.err == nil && frame[0]&0x3f == 0x0f {
+				s.handleDataFrameLocked(path, c, frame, addr, now)
+			}
+			s.mu.Unlock()
+			return
+		}
+		s.handleDataFrameLocked(path, c, frame, addr, now)
+		s.mu.Unlock()
+		return
+	}
+	keys := s.keys
+	s.mu.Unlock()
+	if keys == nil {
+		return
+	}
+	path, c, frame, err := keys.open(pkt)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	if s.err != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.handleDataFrameLocked(path, c, frame, addr, now)
+	s.mu.Unlock()
+}
+
+func (s *serverSession) handleKEMFrame(initial *sessionKeys, path byte, frame []byte, addr net.Addr, now time.Time) {
+	if len(frame) < 9 || frame[0]&0x3f != kemFrameType {
+		return
+	}
+	kind, n, index := frame[1], frame[2], frame[3]
+	seed := binary.BigEndian.Uint32(frame[4:8])
+	dlen := int(frame[8])
+	if len(frame) < 9+dlen {
+		return
+	}
+	data := frame[9 : 9+dlen]
+
+	s.mu.Lock()
+	kem := s.kem
+	if s.err != nil || kem == nil {
+		s.mu.Unlock()
+		return
+	}
+	s.lastRecv = now
+	s.pathAddrs[path] = addr
+
+	if kind == 5 {
+		if kem.done {
+			parts := kem.cipherPart
+			s.mu.Unlock()
+			s.sendKEMCiphertext(initial, path, addr, parts)
+			return
+		}
+		s.mu.Unlock()
+		return
+	}
+	if kem.done || n != keyPieces {
+		s.mu.Unlock()
+		return
+	}
+	switch {
+	case kind == 1 && index < keyPieces && len(data) == kemPiece && kem.parts[index] == nil:
+		kem.parts[index] = append([]byte(nil), data...)
+	case kind == 2 && len(data) == kemPiece+2 && kem.repairs[seed] == nil && len(kem.repairs) < 2*keyPieces:
+		kem.repairs[seed] = append([]byte(nil), data...)
+	default:
+		s.mu.Unlock()
+		return
+	}
+	kem.have++
+	if kem.have < keyPieces {
+		s.mu.Unlock()
+		return
+	}
+	if !handshakeFEC.recoverSources(kem.parts, kem.repairs) {
+		kem.have = keyPieces - 1
+		s.mu.Unlock()
+		return
+	}
+	pub := make([]byte, mlkem.EncapsulationKeySize768)
+	for i, p := range kem.parts {
+		if len(p) != kemPiece {
+			s.mu.Unlock()
+			return
+		}
+		copy(pub[i*kemPiece:], p)
+	}
+	ek, err := mlkem.NewEncapsulationKey768(pub)
+	if err != nil {
+		s.mu.Unlock()
+		return
+	}
+	secret, ciphertext := ek.Encapsulate()
+	prk := hkdf.Extract(sha256.New, secret, kem.chain)
+	digestInput := make([]byte, 0, len(pub)+len(ciphertext))
+	digestInput = append(digestInput, pub...)
+	digestInput = append(digestInput, ciphertext...)
+	digest := sha256.Sum256(digestInput)
+	pq := &sessionKeys{
+		id:        s.id,
+		caps:      s.caps,
+		datagrams: s.caps&capDatagrams != 0,
+		phase:     phaseBit,
+	}
+	pq.recv, err = packetAEAD(prk, "tsubasa key c2s pq v1|", digest[:])
+	if err != nil {
+		s.mu.Unlock()
+		return
+	}
+	pq.send, err = packetAEAD(prk, "tsubasa key s2c pq v1|", digest[:])
+	if err != nil {
+		s.mu.Unlock()
+		return
+	}
+	padded := make([]byte, cipherPieces*kemPiece)
+	copy(padded, ciphertext)
+	cparts := make([][]byte, cipherPieces)
+	for i := range cparts {
+		cparts[i] = padded[i*kemPiece : (i+1)*kemPiece]
+	}
+	kem.done = true
+	kem.cipherPart = cparts
+	kem.pqKeys = pq
+	s.mu.Unlock()
+
+	s.sendKEMCiphertext(initial, path, addr, cparts)
+}
+
+func (s *serverSession) sendKEMCiphertext(initial *sessionKeys, path byte, addr net.Addr, parts [][]byte) {
+	for i, part := range parts {
+		pkt, err := buildKEMPacket(initial, path, 3, cipherPieces, byte(i), 0, part)
+		if err == nil {
+			if wrapped, werr := s.server.mask.wrap(pkt); werr == nil {
+				_, _ = s.server.conn.WriteTo(wrapped, addr)
+			}
+		}
+	}
+	extra, err := rand.Int(rand.Reader, big.NewInt(5))
+	if err != nil {
+		return
+	}
+	for range cipherPieces + int(extra.Int64()) {
+		var raw [4]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return
+		}
+		seed := binary.BigEndian.Uint32(raw[:])
+		pkt, err := buildKEMPacket(initial, path, 4, cipherPieces, 0, seed, handshakeFEC.encodeRepair(parts, seed))
+		if err == nil {
+			if wrapped, werr := s.server.mask.wrap(pkt); werr == nil {
+				_, _ = s.server.conn.WriteTo(wrapped, addr)
+			}
+		}
+	}
+}
+
+func buildKEMPacket(keys *sessionKeys, path, kind, n, index byte, seed uint32, data []byte) ([]byte, error) {
+	size, err := handshakeSize()
+	if err != nil {
+		return nil, err
+	}
+	frame := make([]byte, size-28)
+	frame[0], frame[1], frame[2], frame[3] = kemFrameType, kind, n, index
+	binary.BigEndian.PutUint32(frame[4:], seed)
+	frame[8] = byte(len(data))
+	copy(frame[9:], data)
+	return keys.seal(path, frame)
+}
+
+func (s *serverSession) handleDataFrameLocked(path byte, _ uint64, frame []byte, addr net.Addr, now time.Time) {
+	s.lastRecv = now
+	s.pathAddrs[path] = addr
+	kind := frame[0] & 0x3f
+	if frame[0]&0x80 != 0 {
+		end := len(frame) - 2
+		if end < 1 {
+			return
+		}
+		start := end - int(binary.BigEndian.Uint16(frame[end:]))
+		if start < 1 {
+			return
+		}
+		frame = frame[:start]
+	}
+	if kind != 0x0f || len(frame) < 7 {
+		return
+	}
+	n := int(binary.BigEndian.Uint16(frame[1:]))
+	if n > len(frame)-7 {
+		return
+	}
+	tok := binary.BigEndian.Uint32(frame[3:])
+	if !s.hasToken {
+		s.token = tok
+		s.hasToken = true
+		s.announceWindowsLocked()
+	} else if tok != s.token {
+		return
+	}
+	pn, back, frames, own, err := parseStreamPacket(append([]byte(nil), frame[7:7+n]...))
+	if err != nil {
+		return
+	}
+	for len(frames) > 0 {
+		switch frames[0].kind {
+		case frameGone:
+			go s.shutdown(net.ErrClosed)
+			return
+		case frameTally:
+			if s.sender.ack(frames[0].tally, now) {
+				s.notify()
+			}
+			frames = frames[1:]
+			continue
+		}
+		break
+	}
+	if pn == 0 {
+		return
+	}
+	s.settleAgain = 0
+	s.receiver.accept(path, pn, back, frames, own, now, s.deliverLocked)
+	if s.pendingAck == 0 {
+		s.ackSince = now
+	}
+	s.pendingAck++
+	if s.pendingAck >= s.ackThreshold() {
+		s.sendAckLocked()
+	}
+}
+
+func (s *serverSession) notify() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *serverSession) roundTrip() time.Duration {
+	if s.sender.rtt > 0 {
+		return s.sender.rtt
+	}
+	return initialRTT
+}
+
+func (s *serverSession) reportGap() time.Duration {
+	gap := s.roundTrip() / 16
+	if gap < 2*time.Millisecond {
+		return 2 * time.Millisecond
+	}
+	if gap > 20*time.Millisecond {
+		return 20 * time.Millisecond
+	}
+	return gap
+}
+
+func (s *serverSession) ackThreshold() int {
+	if s.ackEvery <= 0 {
+		return defaultAckEvery
+	}
+	return s.ackEvery
+}
+
+func (s *serverSession) sendAckLocked() {
+	if !s.hasToken {
+		return
+	}
+	report := appendStreamFrame(nil, streamFrame{kind: frameTally, tally: s.receiver.report(time.Now(), s.roundTrip())})
+	s.emitLocked(append(binary.AppendUvarint([]byte{0}, uint64(len(report))), report...))
+	s.pendingAck = 0
+	s.ackSince = time.Time{}
+}
+
+func (s *serverSession) sendFrameLocked(f streamFrame) error {
+	if s.err != nil {
+		return s.err
+	}
+	return s.sender.queue(f, s.server.cfg.FEC, s.server.budget, time.Now(), s.emitLocked)
+}
+
+func (s *serverSession) emitLocked(own []byte) error {
+	if s.err != nil {
+		return s.err
+	}
+	if len(own) == 0 || len(own) > s.server.budget {
+		return errors.New("tsubasa: stream packet too large")
+	}
+	if own[0] != 0 {
+		s.sender.paceAccount(time.Now())
+	}
+	bp := serverFramePool.Get().(*[]byte)
+	frame := (*bp)[:0]
+	if cap(frame) < 7+len(own) {
+		frame = make([]byte, 7+len(own))
+	} else {
+		frame = frame[:7+len(own)]
+	}
+	frame[0] = 0x0f
+	binary.BigEndian.PutUint16(frame[1:], uint16(len(own)))
+	binary.BigEndian.PutUint32(frame[3:], s.token)
+	copy(frame[7:], own)
+	path := s.sender.path(1)
+	addr := s.pathAddrs[path]
+	if addr == nil {
+		addr = s.pathAddrs[0]
+	}
+	select {
+	case s.out <- serverOutgoing{path: path, frame: frame, poolBuf: bp, addr: addr}:
+	default:
+		serverFramePool.Put(bp)
+	}
+	return s.err
+}
+
+func (s *serverSession) writeLoop() {
+	for {
+		select {
+		case <-s.done:
+			return
+		case p := <-s.out:
+			s.mu.Lock()
+			keys := s.keys
+			s.mu.Unlock()
+			if keys == nil {
+				if p.poolBuf != nil {
+					serverFramePool.Put(p.poolBuf)
+				}
+				continue
+			}
+			packet, err := keys.seal(p.path, p.frame)
+			if p.poolBuf != nil {
+				serverFramePool.Put(p.poolBuf)
+			}
+			if err != nil {
+				continue
+			}
+			wrapped, err := s.server.mask.wrap(packet)
+			if err != nil {
+				continue
+			}
+			_, _ = s.server.conn.WriteTo(wrapped, p.addr)
+		}
+	}
+}
+
+func (s *serverSession) maintenance() {
+	t := time.NewTicker(ackTick)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case now := <-t.C:
+			s.mu.Lock()
+			if s.err == nil && s.hasToken {
+				if s.pendingAck > 0 && now.Sub(s.ackSince) >= s.ackDelay {
+					s.sendAckLocked()
+				} else if s.settleAgain > 0 && !now.Before(s.settleAt) {
+					s.sendAckLocked()
+					s.settleAgain--
+					s.settleAt = now.Add(s.reportGap())
+				} else if s.receiver.settleTick(now, s.roundTrip()) {
+					s.sendAckLocked()
+					s.settleAgain, s.settleAt = settleRepeats, now.Add(s.reportGap())
+				}
+				ok, err := s.sender.tick(now, s.emitLocked)
+				if err != nil || !ok {
+					go s.shutdown(os.ErrDeadlineExceeded)
+				}
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (s *serverSession) shutdown(err error) {
+	s.mu.Lock()
+	if s.err != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.err = err
+	close(s.done)
+	for _, st := range s.flows {
+		st.dropLocked(err)
+	}
+	for _, pc := range s.udpFlows {
+		pc.dropLocked(err)
+	}
+	s.notify()
+	s.mu.Unlock()
+	if s.server.sessions.CompareAndDelete(s.id, s) {
+		s.server.numSess.Add(-1)
+	}
+	s.closeWG.Wait()
+}
+
+func (s *serverSession) creditLocked(n uint64) {
+	s.consumed += n
+	if s.consumed-s.lastCredit >= creditStep {
+		s.lastCredit = s.consumed
+		_ = s.sendFrameLocked(streamFrame{kind: frameLimit, value: s.consumed + s.server.cfg.ConnWindow})
+	}
+}
+
+func (s *serverSession) deliverLocked(f streamFrame) {
+	switch f.kind {
+	case frameAckFrequency:
+		if f.id <= s.ackSeq {
+			return
+		}
+		s.ackSeq = f.id
+		s.ackEvery = min(max(int(f.value), 1), maxAckEvery)
+		if f.offset >= uint64(maxAckDelay/time.Microsecond) {
+			s.ackDelay = maxAckDelay
+		} else {
+			s.ackDelay = time.Duration(f.offset) * time.Microsecond
+		}
+	case frameWindows:
+		s.connMax = f.value
+		s.connLimitSet = true
+		s.notify()
+	case frameLimit:
+		if f.id == 0 {
+			if !s.connLimitSet || f.value > s.connMax {
+				s.connMax = f.value
+				s.connLimitSet = true
+				s.notify()
+			}
+			return
+		}
+		if st := s.flows[f.id]; st != nil && (!st.limitSet || f.value > st.limit) {
+			st.limit = f.value
+			st.limitSet = true
+			s.notify()
+		}
+	case frameOpen:
+		target := string(f.data)
+		if len(target) == 0 || len(target) > 255 {
+			return
+		}
+		if len(s.flows)+len(s.udpFlows) >= maxStreams {
+			_ = s.sendFrameLocked(streamFrame{kind: frameReset, id: f.id, value: 1})
+			return
+		}
+		if strings.HasPrefix(target, "udp:") {
+			if s.server.cfg.OnPacket == nil || s.udpFlows[f.id] != nil {
+				return
+			}
+			dst := strings.TrimPrefix(target, "udp:")
+			pc := &serverPacketConn{
+				s:             s,
+				id:            f.id,
+				dst:           dst,
+				done:          make(chan struct{}),
+				input:         make(chan []byte, 64),
+				readDeadline:  pipe.MakeDeadline(),
+				writeDeadline: pipe.MakeDeadline(),
+			}
+			s.udpFlows[f.id] = pc
+			src := s.pathAddrs[0]
+			go s.server.cfg.OnPacket(s.server.ctx, pc, dst, src)
+			return
+		}
+		if s.server.cfg.OnStream == nil || s.flows[f.id] != nil {
+			return
+		}
+		st := &serverStream{
+			s:             s,
+			id:            f.id,
+			limit:         s.server.cfg.StreamWindow,
+			readDeadline:  pipe.MakeDeadline(),
+			writeDeadline: pipe.MakeDeadline(),
+		}
+		s.flows[f.id] = st
+		src := s.pathAddrs[0]
+		go s.server.cfg.OnStream(s.server.ctx, st, target, src)
+	case frameData:
+		st := s.flows[f.id]
+		if st == nil {
+			s.lateDataLocked(f)
+			return
+		}
+		st.receiveLocked(f)
+	case frameDatagram:
+		pc := s.udpFlows[f.id]
+		if pc == nil {
+			return
+		}
+		data := append([]byte(nil), f.data...)
+		select {
+		case pc.input <- data:
+		default:
+		}
+	case frameReset:
+		if st := s.flows[f.id]; st != nil {
+			st.dropLocked(net.ErrClosed)
+		}
+		if pc := s.udpFlows[f.id]; pc != nil {
+			pc.dropLocked(net.ErrClosed)
+		}
+	case framePing:
+		_ = s.sendFrameLocked(streamFrame{kind: framePing})
+	}
+}
+
+func (s *serverSession) lateDataLocked(f streamFrame) {
+	prev, ok := s.retired[f.id]
+	end := f.offset + uint64(len(f.data))
+	if !ok || end < prev.highest || end > prev.limit {
+		return
+	}
+	s.creditLocked(end - prev.highest)
+	if f.fin {
+		delete(s.retired, f.id)
+	} else {
+		prev.highest = end
+		s.retired[f.id] = prev
+	}
+}
+
+func (s *serverSession) waitLocked(timeout <-chan struct{}) error {
+	wake := s.wake
+	done := s.done
+	s.mu.Unlock()
+	defer s.mu.Lock()
+	select {
+	case <-wake:
+		return nil
+	case <-done:
+		return net.ErrClosed
+	case <-timeout:
+		return os.ErrDeadlineExceeded
+	}
+}
+
+type serverStream struct {
+	s  *serverSession
+	id uint64
+
+	err                         error
+	readDeadline, writeDeadline pipe.Deadline
+	sent, limit                 uint64
+	writeClosed, limitSet       bool
+
+	read, next, highest, lastCredit uint64
+	fin                             bool
+	input                           bytes.Buffer
+	pending                         []segment
+}
+
+func (st *serverStream) receiveLocked(f streamFrame) {
+	end := f.offset + uint64(len(f.data))
+	if end > st.highest {
+		if end-st.read > st.s.server.cfg.StreamWindow {
+			st.dropLocked(errors.New("tsubasa: stream window exceeded"))
+			return
+		}
+		st.highest = end
+	}
+	if f.fin {
+		st.fin = true
+	}
+	if end <= st.next {
+		return
+	}
+	if f.offset <= st.next {
+		st.input.Write(f.data[st.next-f.offset:])
+		st.next = end
+		st.drainPendingLocked()
+		st.s.notify()
+		return
+	}
+	if len(st.pending) >= 512 {
+		return
+	}
+	st.pending = append(st.pending, segment{offset: f.offset, data: append([]byte(nil), f.data...)})
+	sort.Slice(st.pending, func(i, j int) bool { return st.pending[i].offset < st.pending[j].offset })
+}
+
+func (st *serverStream) drainPendingLocked() {
+	for len(st.pending) > 0 && st.pending[0].offset <= st.next {
+		seg := st.pending[0]
+		end := seg.offset + uint64(len(seg.data))
+		if end > st.next {
+			st.input.Write(seg.data[st.next-seg.offset:])
+			st.next = end
+		}
+		st.pending = st.pending[1:]
+	}
+}
+
+func (st *serverStream) Read(b []byte) (int, error) {
+	s := st.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for {
+		if st.input.Len() > 0 {
+			n, _ := st.input.Read(b)
+			st.read += uint64(n)
+			if st.read-st.lastCredit >= creditStep {
+				st.lastCredit = st.read
+				_ = s.sendFrameLocked(streamFrame{kind: frameLimit, id: st.id, value: st.read + s.server.cfg.StreamWindow})
+			}
+			s.creditLocked(uint64(n))
+			return n, nil
+		}
+		if st.fin && st.next >= st.highest {
+			return 0, io.EOF
+		}
+		if st.err != nil {
+			return 0, st.err
+		}
+		if s.err != nil {
+			return 0, s.err
+		}
+		timeout := st.readDeadline.Wait()
+		if err := s.waitLocked(timeout); err != nil {
+			return 0, err
+		}
+	}
+}
+
+func (st *serverStream) Write(b []byte) (int, error) {
+	s := st.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	written := 0
+	for len(b) > 0 {
+		if st.err != nil {
+			return written, st.err
+		}
+		if st.writeClosed {
+			return written, net.ErrClosed
+		}
+		if s.err != nil {
+			return written, s.err
+		}
+		timeout := st.writeDeadline.Wait()
+		select {
+		case <-timeout:
+			return written, os.ErrDeadlineExceeded
+		default:
+		}
+		if st.sent >= st.limit || s.sent >= s.connMax || s.sender.full() || len(s.out) >= cap(s.out)*3/4 {
+			if err := s.waitLocked(timeout); err != nil {
+				return written, err
+			}
+			continue
+		}
+		n := min(len(b), s.server.budget-64)
+		if left := st.limit - st.sent; uint64(n) > left {
+			n = int(left)
+		}
+		if left := s.connMax - s.sent; uint64(n) > left {
+			n = int(left)
+		}
+		if err := s.sendFrameLocked(streamFrame{kind: frameData, id: st.id, offset: st.sent, data: b[:n]}); err != nil {
+			return written, err
+		}
+		st.sent += uint64(n)
+		s.sent += uint64(n)
+		written += n
+		b = b[n:]
+	}
+	return written, nil
+}
+
+func (st *serverStream) Close() error {
+	s := st.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st.err != nil {
+		return nil
+	}
+	if !st.writeClosed {
+		st.writeClosed = true
+		_ = s.sendFrameLocked(streamFrame{kind: frameData, id: st.id, offset: st.sent, fin: true})
+	}
+	st.dropLocked(net.ErrClosed)
+	return nil
+}
+
+func (st *serverStream) dropLocked(err error) {
+	if st.err != nil {
+		return
+	}
+	st.err = err
+	delete(st.s.flows, st.id)
+	if !st.fin {
+		if st.s.retired == nil {
+			st.s.retired = make(map[uint64]retiredStream)
+		}
+		if len(st.s.retired) >= 2*maxStreams {
+			var oldestID uint64
+			var oldest retiredStream
+			first := true
+			for id, rs := range st.s.retired {
+				if first || id < oldestID {
+					oldestID, oldest, first = id, rs, false
+				}
+			}
+			delete(st.s.retired, oldestID)
+			if oldest.limit > oldest.highest {
+				st.s.creditLocked(oldest.limit - oldest.highest)
+			}
+		}
+		st.s.retired[st.id] = retiredStream{st.highest, st.lastCredit + st.s.server.cfg.StreamWindow}
+	}
+	st.s.creditLocked(st.highest - st.read)
+	st.input = bytes.Buffer{}
+	st.pending = nil
+	st.SetDeadline(time.Time{})
+	st.s.notify()
+}
+
+func (st *serverStream) LocalAddr() net.Addr  { return st.s.server.conn.LocalAddr() }
+func (st *serverStream) RemoteAddr() net.Addr { return st.s.pathAddrs[0] }
+func (st *serverStream) SetDeadline(t time.Time) error {
+	st.readDeadline.Set(t)
+	st.writeDeadline.Set(t)
+	return nil
+}
+func (st *serverStream) SetReadDeadline(t time.Time) error  { st.readDeadline.Set(t); return nil }
+func (st *serverStream) SetWriteDeadline(t time.Time) error { st.writeDeadline.Set(t); return nil }
+
+type serverPacketConn struct {
+	s     *serverSession
+	id    uint64
+	dst   string
+	done  chan struct{}
+	input chan []byte
+
+	readDeadline  pipe.Deadline
+	writeDeadline pipe.Deadline
+	closed        bool
+}
+
+func (pc *serverPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	s := pc.s
+	s.mu.Lock()
+	timeout := pc.readDeadline.Wait()
+	s.mu.Unlock()
+	select {
+	case <-pc.done:
+		return 0, nil, net.ErrClosed
+	case <-s.done:
+		return 0, nil, net.ErrClosed
+	case <-timeout:
+		return 0, nil, os.ErrDeadlineExceeded
+	case data := <-pc.input:
+		return copy(p, data), s.pathAddrs[0], nil
+	}
+}
+
+func (pc *serverPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	s := pc.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if pc.closed || s.err != nil {
+		return 0, net.ErrClosed
+	}
+	if len(p) > s.server.budget-64 {
+		return 0, errors.New("tsubasa: UDP datagram exceeds packet budget")
+	}
+	if err := s.sendFrameLocked(streamFrame{kind: frameDatagram, id: pc.id, data: p}); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (pc *serverPacketConn) Close() error {
+	s := pc.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pc.dropLocked(net.ErrClosed)
+	return nil
+}
+
+func (pc *serverPacketConn) dropLocked(_ error) {
+	if pc.closed {
+		return
+	}
+	pc.closed = true
+	close(pc.done)
+	delete(pc.s.udpFlows, pc.id)
+	pc.readDeadline.Set(time.Time{})
+	pc.writeDeadline.Set(time.Time{})
+}
+
+func (pc *serverPacketConn) LocalAddr() net.Addr { return pc.s.server.conn.LocalAddr() }
+func (pc *serverPacketConn) SetDeadline(t time.Time) error {
+	pc.readDeadline.Set(t)
+	pc.writeDeadline.Set(t)
+	return nil
+}
+func (pc *serverPacketConn) SetReadDeadline(t time.Time) error  { pc.readDeadline.Set(t); return nil }
+func (pc *serverPacketConn) SetWriteDeadline(t time.Time) error { pc.writeDeadline.Set(t); return nil }

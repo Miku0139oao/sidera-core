@@ -27,4 +27,5 @@ Miku0139oao/aster-core (https://github.com/Miku0139oao/aster-core, GPL-3.0),
 which independently implements the Tsubasa wire protocol described in
 `PROTOCOL.md` (https://github.com/AFK-in-RL/tsubasa/blob/v1.310.34/PROTOCOL.md).
 The `packet.go` and `packet_test.go` files keep Sidera Core's `sing` packet
-connection integration.
+connection integration. The Tsubasa v2 server transport (`transport/tsubasa/server.go`)
+and inbound (`protocol/tsubasa/inbound.go`) are independently implemented under GPL-3.0.
