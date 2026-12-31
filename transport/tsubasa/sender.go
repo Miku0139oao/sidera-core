@@ -303,10 +303,7 @@ func (s *sender) queued() bool {
 	}
 	limit := s.minRTT + 12*time.Millisecond
 	if s.serverMode {
-		if q := s.minRTT + s.minRTT/4; q > limit {
-			limit = q
-		}
-		if q := s.minRTT + 15*time.Millisecond; q > limit {
+		if q := s.minRTT + s.minRTT/5; q > limit {
 			limit = q
 		}
 	}
@@ -326,6 +323,10 @@ func (s *sender) paceUpdate() {
 	packets := float64(s.window)
 	if s.fec {
 		packets *= float64(stripeSize+2) / stripeSize
+	}
+	if s.serverMode && s.queued() {
+		// 排队延迟抬头时轻微放慢发送节奏（不剧砍窗口），提前排空队列避免尾部突发丢包。
+		packets *= 0.90
 	}
 	if packets < 1 {
 		packets = 1
