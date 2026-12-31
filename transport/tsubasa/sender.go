@@ -381,6 +381,10 @@ func (s *sender) paceUpdate() {
 		// 避免短 RTT 大窗口（如 HK minRTT=11ms, win=2575）把 paceGap 压到 5us (274MB/s)
 		// 直接打爆 ISP 队列；允许 1.20× 实测交付速率供慢启动与探测向上生长。
 		headroom := 1.20
+		if s.window < s.ssthresh {
+			// 慢启动阶段允许 2× 实测交付速率以保持正常翻倍起跑，避免起跑被 1.2× 拖慢。
+			headroom = 2.0
+		}
 		if s.queued() {
 			headroom = 0.95
 		}
