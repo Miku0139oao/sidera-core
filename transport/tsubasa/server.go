@@ -32,7 +32,7 @@ const (
 	defaultServerStreamWindow = 8 << 20
 	defaultServerIdleTimeout  = 90 * time.Second
 	defaultServerMaxSessions  = 64
-	serverOutQueueCap         = 2048
+	serverOutQueueCap         = 1024
 	serverMaxSendWindow       = 4096
 	serverPacketBufCap        = 2048
 )
