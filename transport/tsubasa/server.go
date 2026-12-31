@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/mlkem"
 	"crypto/rand"
@@ -33,13 +34,65 @@ const (
 	defaultServerMaxSessions  = 64
 	serverOutQueueCap         = 4096
 	serverMaxSendWindow       = 4096
+	serverPacketBufCap        = 2048
 )
 
-var serverFramePool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 0, 1600)
-		return &b
-	},
+var (
+	serverFramePool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, serverPacketBufCap)
+			return &b
+		},
+	}
+	serverPacketPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, serverPacketBufCap)
+			return &b
+		},
+	}
+)
+
+// sealAndWrapInto encrypts frame directly into dst (starting at offset 17 when
+// mask is active) and applies the obfuscation header/CTR in place — zero extra
+// heap allocations and zero intermediate copy between AEAD Seal and obfs wrap.
+func sealAndWrapInto(dst []byte, keys *sessionKeys, mask packetMask, path byte, frame []byte) ([]byte, error) {
+	if int(path) >= len(keys.next) || len(frame) == 0 || (frame[0]&0x3f == kemFrameType) != keys.kemOnly {
+		return nil, errInvalidPacket
+	}
+	number := keys.next[path].Add(1) - 1
+	if number >= numberLimit {
+		return nil, errors.New("tsubasa: packet counter exhausted")
+	}
+	headroom := 0
+	if mask.block != nil {
+		headroom = 17
+	}
+	total := headroom + 12 + len(frame) + keys.send.Overhead()
+	if cap(dst) < total {
+		dst = make([]byte, total)
+	} else {
+		dst = dst[:total]
+	}
+	out := dst[headroom:]
+	binary.BigEndian.PutUint32(out, keys.id)
+	binary.BigEndian.PutUint64(out[4:], keys.phase|uint64(path)<<56|number)
+	var nonce [12]byte
+	copy(nonce[4:], out[4:12])
+	keys.send.Seal(out[:12], nonce[:], frame, out[:12])
+	if mask.block == nil {
+		return out, nil
+	}
+	if _, err := rand.Read(dst[:17]); err != nil {
+		return nil, err
+	}
+	if mask.tls {
+		dst[0], dst[1], dst[2] = 0x17, 3, 3
+		binary.BigEndian.PutUint16(dst[3:], uint16(total-5))
+	}
+	var iv [aes.BlockSize]byte
+	copy(iv[:], dst[5:17])
+	cipher.NewCTR(mask.block, iv[:]).XORKeyStream(dst[17:], dst[17:])
+	return dst, nil
 }
 
 type ServerConfig struct {
@@ -60,6 +113,7 @@ type ServerConfig struct {
 type Server struct {
 	cfg     ServerConfig
 	conn    net.PacketConn
+	batch   *serverBatchIO
 	psk     []byte
 	mask    packetMask
 	budget  int
@@ -137,6 +191,7 @@ func NewServer(ctx context.Context, conn net.PacketConn, cfg ServerConfig) (*Ser
 	s := &Server{
 		cfg:         cfg,
 		conn:        conn,
+		batch:       newServerBatchIO(conn),
 		psk:         psk,
 		mask:        mask,
 		budget:      budget,
@@ -201,6 +256,32 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) readLoop() {
+	if s.batch != nil {
+		msgs := s.batch.newReadMsgs()
+		for {
+			n, err := s.batch.readBatch(msgs)
+			if err != nil {
+				if n == 0 {
+					return
+				}
+			}
+			now := time.Now()
+			for i := range n {
+				m := &msgs[i]
+				if m.N == 0 {
+					continue
+				}
+				pkt := s.mask.unwrap(m.Buffers[0][:m.N])
+				if len(pkt) == 0 {
+					continue
+				}
+				s.handleRaw(pkt, m.Addr, now)
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
 	buf := make([]byte, 65535)
 	for {
 		n, addr, err := s.conn.ReadFrom(buf)
@@ -820,7 +901,10 @@ func (s *serverSession) handleDataFrameLocked(path byte, counter uint64, frame [
 	} else if tok != s.token {
 		return
 	}
-	pn, back, frames, own, err := parseStreamPacket(append([]byte(nil), frame[7:7+n]...))
+	// Fast path: parse in place first so pure ACK/tally/gone packets (pn == 0)
+	// never allocate or copy. Only copy when pn > 0 (which may be retained by
+	// receiver.held or FEC stripes across reads).
+	pn, back, frames, own, err := parseStreamPacket(frame[7 : 7+n])
 	if err != nil {
 		return
 	}
@@ -840,6 +924,13 @@ func (s *serverSession) handleDataFrameLocked(path byte, counter uint64, frame [
 	}
 	if pn == 0 {
 		return
+	}
+	pn, back, frames, own, err = parseStreamPacket(append([]byte(nil), frame[7:7+n]...))
+	if err != nil {
+		return
+	}
+	for len(frames) > 0 && (frames[0].kind == frameTally || frames[0].kind == frameGone) {
+		frames = frames[1:]
 	}
 	s.settleAgain = 0
 	s.receiver.accept(path, pn, back, frames, own, now, s.deliverLocked)
@@ -941,12 +1032,16 @@ func (s *serverSession) emitLocked(own []byte) error {
 }
 
 func (s *serverSession) writeLoop() {
+	if s.server.batch != nil {
+		s.writeLoopBatch()
+		return
+	}
 	for {
 		select {
 		case <-s.done:
 			return
 		case p := <-s.out:
-			if len(s.out) == cap(s.out)*3/4-1 {
+			if len(s.out) <= cap(s.out)*3/4-1 {
 				s.mu.Lock()
 				s.notify()
 				s.mu.Unlock()
@@ -958,18 +1053,82 @@ func (s *serverSession) writeLoop() {
 				}
 				continue
 			}
-			packet, err := keys.seal(p.path, p.frame)
+			pb := serverPacketPool.Get().(*[]byte)
+			packet, err := sealAndWrapInto(*pb, keys, s.server.mask, p.path, p.frame)
 			if p.poolBuf != nil {
 				serverFramePool.Put(p.poolBuf)
 			}
-			if err != nil {
-				continue
+			if err == nil {
+				_, _ = s.server.conn.WriteTo(packet, p.addr)
 			}
-			wrapped, err := s.server.mask.wrap(packet)
-			if err != nil {
-				continue
+			if cap(*pb) == serverPacketBufCap {
+				serverPacketPool.Put(pb)
 			}
-			_, _ = s.server.conn.WriteTo(wrapped, p.addr)
+		}
+	}
+}
+
+func (s *serverSession) writeLoopBatch() {
+	var pending [serverBatchSize]serverOutgoing
+	var pktBufs [serverBatchSize]*[]byte
+	msgs := s.server.batch.newWriteMsgs()
+	for {
+		var first serverOutgoing
+		select {
+		case <-s.done:
+			return
+		case first = <-s.out:
+		}
+		count := 1
+		pending[0] = first
+	drain:
+		for count < serverBatchSize {
+			select {
+			case next := <-s.out:
+				pending[count] = next
+				count++
+			default:
+				break drain
+			}
+		}
+		if len(s.out) <= cap(s.out)*3/4 {
+			s.mu.Lock()
+			if s.waiters > 0 {
+				s.notify()
+			}
+			s.mu.Unlock()
+		}
+		keys := s.keysPtr.Load()
+		nMsgs := 0
+		for i := range count {
+			p := pending[i]
+			if keys != nil {
+				pb := serverPacketPool.Get().(*[]byte)
+				packet, err := sealAndWrapInto(*pb, keys, s.server.mask, p.path, p.frame)
+				if err == nil {
+					msgs[nMsgs].Buffers[0] = packet
+					msgs[nMsgs].Addr = p.addr
+					pktBufs[nMsgs] = pb
+					nMsgs++
+				} else if cap(*pb) == serverPacketBufCap {
+					serverPacketPool.Put(pb)
+				}
+			}
+			if p.poolBuf != nil {
+				serverFramePool.Put(p.poolBuf)
+			}
+			pending[i] = serverOutgoing{}
+		}
+		if nMsgs > 0 {
+			_, _ = s.server.batch.writeBatch(msgs[:nMsgs])
+			for i := range nMsgs {
+				msgs[i].Buffers[0] = nil
+				msgs[i].Addr = nil
+				if pb := pktBufs[i]; pb != nil && cap(*pb) == serverPacketBufCap {
+					serverPacketPool.Put(pb)
+				}
+				pktBufs[i] = nil
+			}
 		}
 	}
 }
