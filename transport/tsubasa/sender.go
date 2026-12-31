@@ -80,7 +80,7 @@ func (s *sender) initServer(maxWin int) {
 	if maxWin <= 0 {
 		maxWin = 4096
 	}
-	*s = sender{next: 1, acked: 1, window: 128, ssthresh: maxWin, maxWin: maxWin, rto: initialRTT}
+	*s = sender{next: 1, acked: 1, window: 64, ssthresh: maxWin, maxWin: maxWin, rto: initialRTT}
 }
 
 func (s *sender) path(n int) byte {

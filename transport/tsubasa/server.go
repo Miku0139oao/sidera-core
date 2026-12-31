@@ -1082,7 +1082,7 @@ func (s *serverSession) writeLoopBatch() {
 		count := 1
 		pending[0] = first
 	drain:
-		for count < serverBatchSize {
+		for count < 16 {
 			select {
 			case next := <-s.out:
 				pending[count] = next
@@ -1494,7 +1494,10 @@ func (st *serverStream) Write(b []byte) (int, error) {
 			}
 			continue
 		}
-		if wait := s.sender.paceWait(time.Now()); wait > 0 {
+		// Coalesce sub-200us pacing sleeps into tiny ~8-15 packet micro-bursts
+		// so Go timer/futex wakeup latency (~35us) cannot cap throughput at ~40MB/s
+		// while preserving exact long-run paced average rate via paceNext.
+		if wait := s.sender.paceWait(time.Now()); wait >= 200*time.Microsecond {
 			if err := s.waitPaceLocked(wait, timeout); err != nil {
 				return written, err
 			}
