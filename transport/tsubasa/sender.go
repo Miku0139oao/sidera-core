@@ -68,13 +68,9 @@ type sender struct {
 	probeAck uint64
 	probeAt  time.Time
 
-	// serverMode short-window loss tracking & delivery-rate pacing cap
+	// serverMode short-window loss tracking
 	serverLossPkts uint64
 	serverAckPkts  uint64
-	rateStart      time.Time
-	rateAcked      uint64
-	maxWirePPS     float64
-	maxWireAt      time.Time
 
 	// Optional server-side buffer pooling hooks (leave nil on Client).
 	allocBuf   func(size int) (buf []byte, headroom int, token any)
@@ -170,34 +166,6 @@ func (s *sender) ack(t *ackReport, now time.Time) bool {
 		if s.serverAckPkts > 2048 {
 			s.serverAckPkts /= 2
 			s.serverLossPkts /= 2
-		}
-		if s.rateStart.IsZero() || probeDelayed {
-			s.rateStart = now
-			s.rateAcked = 0
-		} else if idleGap := max(4*s.minRTT, 500*time.Millisecond); now.Sub(s.rateStart) > idleGap {
-			s.rateStart = now
-			s.rateAcked = uint64(n)
-		} else {
-			s.rateAcked += uint64(n)
-			minSpan := max(s.minRTT/2, 5*time.Millisecond)
-			if s.rateAcked >= 128 {
-				if elapsed := now.Sub(s.rateStart); elapsed >= minSpan {
-					pps := float64(s.rateAcked) / elapsed.Seconds()
-					if s.fec {
-						pps *= float64(stripeSize+2) / stripeSize
-					}
-					if pps >= s.maxWirePPS {
-						s.maxWirePPS = pps
-						s.maxWireAt = now
-					} else if s.queued() && now.Sub(s.maxWireAt) > 2*time.Second && s.window >= 256 {
-						// 仅在真实排队且已满窗饱和时才缓慢下调峰值，避免慢启动或空闲后的小样本自我限速。
-						s.maxWirePPS = s.maxWirePPS*0.85 + pps*0.15
-						s.maxWireAt = now
-					}
-					s.rateStart = now
-					s.rateAcked = 0
-				}
-			}
 		}
 	}
 	if s.recovery == 0 {
@@ -314,18 +282,6 @@ func (s *sender) enterRecovery(now time.Time) {
 	}
 	s.wmax = w
 	nw := min(max(int(w*beta), minWin), s.window)
-	if s.serverMode && s.queued() && s.maxWirePPS >= 25000 && s.minRTT > 0 {
-		// 排队丢包时直接对齐实测交付速率的 BDP，避免短 RTT 链路（如 HK 11ms）
-		// 从高窗口逐级砍半引发上千次重传风暴。
-		fecFactor := 1.0
-		if s.fec {
-			fecFactor = float64(stripeSize+2) / stripeSize
-		}
-		bdp := int(s.maxWirePPS * s.minRTT.Seconds() / fecFactor * 0.95)
-		if bdp >= 128 && bdp < nw {
-			nw = bdp
-		}
-	}
 	s.window = nw
 	if !randomLoss {
 		s.ssthresh = nw
@@ -347,9 +303,9 @@ func (s *sender) queued() bool {
 	}
 	limit := s.minRTT + 12*time.Millisecond
 	if s.serverMode {
-		// 短 RTT 链路（如 HK 11ms）使用更紧的排队阈值，避免在慢启动翻倍时冲爆 policer。
-		pad := min(max(s.minRTT/4, 6*time.Millisecond), 12*time.Millisecond)
-		limit = s.minRTT + pad
+		if q := s.minRTT + s.minRTT/5; q > limit {
+			limit = q
+		}
 	}
 	if j := 2 * s.jitter; s.minRTT+j > limit {
 		limit = s.minRTT + j
@@ -376,25 +332,9 @@ func (s *sender) paceUpdate() {
 		packets = 1
 	}
 	gap := s.minRTT.Seconds() / packets
-	if s.serverMode && s.maxWirePPS >= 25000 {
-		// 避免短 RTT 大窗口（如 HK minRTT=11ms, win=2575）把 paceGap 压到 5us (274MB/s)
-		// 直接打爆 ISP 队列；慢启动允许 2× 实测交付速率翻倍，仅在排队或避让阶段限速。
-		headroom := 1.20
-		if s.window < s.ssthresh {
-			headroom = 2.0
-		}
-		if s.queued() {
-			headroom = 0.95
-		}
-		if capPPS := max(s.maxWirePPS*headroom, 25000); capPPS > 0 {
-			if capGap := 1.0 / capPPS; capGap > gap {
-				gap = capGap
-			}
-		}
-	}
 	minGap := 5e-6
 	if s.serverMode {
-		minGap = 9e-6 // ~111kpps (~120MB/s goodput w/ FEC), prevents 274MB/s short-RTT bursts
+		minGap = 9.5e-6 // ~105kpps (~115MB/s goodput w/ FEC); zero effect on >=50ms RTT, prevents short-RTT bursts
 	}
 	if gap < minGap {
 		gap = minGap
