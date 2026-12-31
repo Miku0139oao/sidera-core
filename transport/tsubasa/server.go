@@ -32,7 +32,7 @@ const (
 	defaultServerStreamWindow = 8 << 20
 	defaultServerIdleTimeout  = 90 * time.Second
 	defaultServerMaxSessions  = 64
-	serverOutQueueCap         = 4096
+	serverOutQueueCap         = 256
 	serverMaxSendWindow       = 4096
 	serverPacketBufCap        = 2048
 )
@@ -671,6 +671,7 @@ func newServerSession(srv *Server, id uint32, caps uint64, addr net.Addr, now ti
 	s.pathAddrs[0] = addr
 	s.sender.initServer(serverMaxSendWindow)
 	s.sender.fec = srv.cfg.FEC
+	s.sender.fecAlways = srv.cfg.FEC
 	s.sender.allocBuf = func(size int) ([]byte, int, any) {
 		pf := getPooledFrame()
 		if cap(pf.buf) < serverFrameHeadroom+size {
@@ -995,8 +996,20 @@ func (s *serverSession) handleDataFrameLocked(path byte, counter uint64, frame [
 			go s.shutdown(net.ErrClosed)
 			return
 		case frameTally:
-			if s.sender.ack(frames[0].tally, now) {
+			t := frames[0].tally
+			if s.sender.ack(t, now) {
 				s.notify()
+			}
+			// Fast repair-gap unblock: if the peer is already receiving packets well
+			// past pending[0] while cumulative ACK sits on a non-pending packet (e.g.
+			// a dropped frameRepair), advance the receiver's floor immediately rather
+			// than waiting for the 5ms tick and end-of-stripe.
+			if t != nil && len(s.sender.pending) > 0 {
+				headPN := s.sender.pending[0].pn
+				if s.sender.acked < headPN && t.largest > headPN+stripeSize && s.sender.probeAck != s.sender.acked &&
+					(s.sender.first == 0 || s.sender.next-s.sender.first < receiveStripeSpan-16) {
+					_ = s.sender.probe(now, s.emitLocked, headPN)
+				}
 			}
 			frames = frames[1:]
 			continue

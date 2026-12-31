@@ -56,6 +56,8 @@ type sender struct {
 	paceGap     time.Duration
 	paceNext    time.Time
 	fec         bool
+	fecAlways   bool
+	serverMode  bool
 	first       uint64
 	started     time.Time
 	sources     [][]byte
@@ -65,6 +67,10 @@ type sender struct {
 	// 为哪个累计确认缺口发过水位线探针、何时发的。
 	probeAck uint64
 	probeAt  time.Time
+
+	// serverMode short-window loss tracking
+	serverLossPkts uint64
+	serverAckPkts  uint64
 
 	// Optional server-side buffer pooling hooks (leave nil on Client).
 	allocBuf   func(size int) (buf []byte, headroom int, token any)
@@ -88,7 +94,7 @@ func (s *sender) initServer(maxWin int) {
 	if maxWin <= 0 {
 		maxWin = 4096
 	}
-	*s = sender{next: 1, acked: 1, window: 64, ssthresh: maxWin, maxWin: maxWin, rto: initialRTT}
+	*s = sender{next: 1, acked: 1, window: 128, ssthresh: maxWin, maxWin: maxWin, serverMode: true, rto: initialRTT}
 }
 
 func (s *sender) path(n int) byte {
@@ -143,10 +149,23 @@ func (s *sender) ack(t *ackReport, now time.Time) bool {
 	}
 
 	// 重传后的累计确认无法区分原包和重传包，不用来测量往返时间。
+	// 若之前停在探针缺口上，被探针放行的旧包也不用于 RTT 采样，避免 RTO 暴涨。
 	last := s.pending[n-1]
-	if s.pending[0].retries == 0 && last.retries == 0 && last.pn+1 == t.next {
+	probeDelayed := !s.probeAt.IsZero() && last.sent.Before(s.probeAt)
+	if !probeDelayed && s.pending[0].retries == 0 && last.retries == 0 && last.pn+1 == t.next {
 		if sample := now.Sub(last.sent); sample > 0 {
 			s.sampleRTT(sample, now)
+		}
+	}
+	if len(s.pending) == n || s.acked >= s.pending[n].pn {
+		s.probeAt = time.Time{}
+		s.probeAck = 0
+	}
+	if s.serverMode {
+		s.serverAckPkts += uint64(n)
+		if s.serverAckPkts > 2048 {
+			s.serverAckPkts /= 2
+			s.serverLossPkts /= 2
 		}
 	}
 	if s.recovery == 0 {
@@ -246,12 +265,33 @@ func (s *sender) enterRecovery(now time.Time) {
 	if w < 1 {
 		w = 1
 	}
+	beta := lossBeta
+	minWin := minSendWindow
+	randomLoss := false
+	if s.serverMode && !s.queued() {
+		// 延迟未升高时判断近期丢包率：轻度随机丢包（<5%）不剧砍窗口、不打回慢启动外，
+		// 避免 FEC 未救回的偶发 2-3 包突发把长肥管道吞吐砸到数 MB/s；
+		// 一旦 RTT 升高（出现排队）或近期重传率 >=5%，立刻走标准 0.7× 拥塞回退。
+		total := s.serverAckPkts + s.serverLossPkts
+		lossHigh := total >= 64 && s.serverLossPkts*20 >= total // >= 5%
+		if !lossHigh {
+			randomLoss = true
+			beta = 0.95
+			minWin = 128
+		}
+	}
 	s.wmax = w
-	nw := min(max(int(w*lossBeta), minSendWindow), s.window)
-	s.window, s.ssthresh = nw, nw
-	s.recovery = s.next - 1
+	nw := min(max(int(w*beta), minWin), s.window)
+	s.window = nw
+	if !randomLoss {
+		s.ssthresh = nw
+		s.recovery = s.next - 1
+	} else {
+		// 保持 slow-start 上限与较短恢复窗口，让轻度随机丢包后可迅速恢复 BDP。
+		s.recovery = min(s.next-1, s.acked+uint64(max(s.window/4, 32)))
+	}
 	s.cubicEpoch = now
-	s.cubicK = time.Duration(math.Cbrt(s.wmax*(1-lossBeta)/cubicC) * float64(time.Second))
+	s.cubicK = time.Duration(math.Cbrt(s.wmax*(1-beta)/cubicC) * float64(time.Second))
 	s.cubicCredit = 0
 	s.paceUpdate()
 }
@@ -262,6 +302,14 @@ func (s *sender) queued() bool {
 		return false
 	}
 	limit := s.minRTT + 12*time.Millisecond
+	if s.serverMode {
+		if q := s.minRTT + s.minRTT/4; q > limit {
+			limit = q
+		}
+		if q := s.minRTT + 15*time.Millisecond; q > limit {
+			limit = q
+		}
+	}
 	if j := 2 * s.jitter; s.minRTT+j > limit {
 		limit = s.minRTT + j
 	}
@@ -319,7 +367,15 @@ func (s *sender) sampleRTT(sample time.Duration, now time.Time) {
 		s.jitter = (3*s.jitter + (s.rtt - sample).Abs()) / 4
 		s.rtt = (7*s.rtt + sample) / 8
 	}
-	s.rto = min(max(s.rtt+4*s.jitter, 100*time.Millisecond), 3*time.Second)
+	if s.serverMode {
+		floor := max(2*s.minRTT+15*time.Millisecond, 55*time.Millisecond)
+		if s.minRTT == 0 {
+			floor = 100 * time.Millisecond
+		}
+		s.rto = min(max(s.rtt+4*s.jitter, floor), 1500*time.Millisecond)
+	} else {
+		s.rto = min(max(s.rtt+4*s.jitter, 100*time.Millisecond), 3*time.Second)
+	}
 	if s.minRTT == 0 || sample < s.minRTT {
 		s.minRTT, s.minRTTAt = sample, now
 	} else if now.Sub(s.minRTTAt) > minRTTMemory {
@@ -410,17 +466,19 @@ func (s *sender) queue(f streamFrame, fec bool, budget int, now time.Time, emit 
 	} else if tok != nil && s.releaseBuf != nil {
 		s.releaseBuf(tok)
 	}
-	if fec && len(s.sources) == 2*stripeSize {
-		return s.flush(emit, now, true)
+	if fec && len(s.sources) >= 2*stripeSize {
+		_ = s.flush(emit, now, true)
+		return nil
 	}
 	return nil
 }
 
 // flush 送出条带的修复包；full 为 false 是闲置计时器触发的尾条带，
 // 大小不定、最可能落在请求或回应的结尾，遗失代价高，一律补上修复。
-// 完整的条带只在最近有重传（fecHold 内）时加送修复，干净路径省下固定开销。
+// 完整的条带只在最近有重传（fecHold 内）时加送修复，干净路径省下固定开销；
+// 服务端明确开启 fec 時可設 fecAlways 保持連續修復，避免長連線閒置後掉包卡住。
 func (s *sender) flush(emit func([]byte) error, now time.Time, full bool) error {
-	if full && now.Sub(s.lossAt) > fecHold {
+	if full && !s.fecAlways && now.Sub(s.lossAt) > fecHold {
 		s.clearStripe()
 		return nil
 	}
@@ -453,18 +511,29 @@ func (s *sender) due(p *sentPacket, now time.Time) bool {
 	wait := s.rto << p.retries
 	if p.retries == 0 && s.settled > p.pn+3 {
 		// 缺口后至少三包已过重排期，首次重传可缩短等待，仍为乱序留出时间。
-		if early := s.rtt + 2*s.jitter + 20*time.Millisecond; early < wait {
+		pad := 20 * time.Millisecond
+		if s.serverMode {
+			pad = 10 * time.Millisecond
+		}
+		if early := s.rtt + 2*s.jitter + pad; early < wait {
 			wait = early
 		}
 	}
-	if wait > 3*time.Second {
-		wait = 3 * time.Second
+	maxWait := 3 * time.Second
+	if s.serverMode {
+		maxWait = 1500 * time.Millisecond
+	}
+	if wait > maxWait {
+		wait = maxWait
 	}
 	return now.Sub(p.sent) >= wait
 }
 
 // probeWait 是探针发出后等水位线往返一轮的时间。
 func (s *sender) probeWait() time.Duration {
+	if s.serverMode {
+		return s.rtt + 2*s.jitter + 10*time.Millisecond
+	}
 	return s.rtt + 2*s.jitter + 25*time.Millisecond
 }
 
@@ -499,8 +568,12 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 			return true, nil
 		}
 		if s.probeAck != s.acked {
-			if err := s.probe(now, emit, head.pn); err != nil {
-				return false, err
+			if !s.serverMode || s.settled > head.pn || now.Sub(head.sent) >= s.rtt+2*s.jitter+10*time.Millisecond {
+				if err := s.probe(now, emit, head.pn); err != nil {
+					return false, err
+				}
+			} else {
+				return true, nil
 			}
 		}
 		if now.Sub(s.probeAt) < s.probeWait() {
@@ -520,7 +593,11 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 	s.lossAt = now
 	// 仅在最早缺口附近补发超时候选。累计 ACK 不前进时不向后扫描，
 	// 已补发的候选只有成为队首后才能再次重传。
-	n := min(len(s.pending), retryBatch)
+	batch := retryBatch
+	if s.serverMode && !s.queued() {
+		batch = 8
+	}
+	n := min(len(s.pending), batch)
 	if s.acked < head.pn {
 		n = 1
 	}
@@ -539,6 +616,9 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 			return false, err
 		}
 		p.sent, p.retries = now, p.retries+1
+		if s.serverMode {
+			s.serverLossPkts++
+		}
 	}
 	// 前面的数据报或修复包可能已丢。重发的 own 不能改，用新包通告最新下界。
 	if s.acked < head.pn && s.first == 0 {
