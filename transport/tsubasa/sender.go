@@ -99,9 +99,9 @@ func (s *sender) limit() int {
 
 func (s *sender) stripeLen() int {
 	if s.serverMode && s.fecAlways && s.minRTT > 0 && s.minRTT < 30*time.Millisecond {
-		// 低 RTT 链路（如 HK ~11-17ms）采用 2/16（+12.5% 开销）提升有效吞吐；
-		// 较高 RTT 链路（如 SG ~51ms）维持 2/8（+25% 开销），将双包撞带概率降至约 1/3.4。
-		return 16
+		// 低 RTT 链路（如 HK ~11-17ms）采用 2/24（对半切符号，实际线路开销约 +4.4%）；
+		// 较高 RTT 链路（如 SG ~51ms）维持 2/8（实际约 +13%），降低双包撞带概率。
+		return 24
 	}
 	return stripeSize
 }
@@ -237,6 +237,10 @@ func (s *sender) grow(n int, now time.Time) {
 		return
 	}
 	lim := s.limit()
+	if s.serverMode && s.window > lim {
+		// 闲置期间 minRTT 暂时升高可能让 window 超过后续回落后的 lim，这里及时收拢。
+		s.window = lim
+	}
 	if s.window < s.ssthresh {
 		s.window += n
 		if s.window > lim {
@@ -356,7 +360,11 @@ func (s *sender) paceUpdate() {
 	gap := s.minRTT.Seconds() / packets
 	minGap := 5e-6
 	if s.serverMode {
-		minGap = 11.5e-6 // ~87kpps (~95MB/s goodput w/ 2/16 FEC, ~88MB/s w/ 2/8); prevents HK 9.5us burst cliff
+		minGap = 11.5e-6 // SG/high-RTT default; keep unchanged
+		if s.minRTT < 30*time.Millisecond {
+			// HK 实测 12.8-13.0us 会连续撞穿队列上限（rec=22/retx=2647），13.9-14.8us 接近零丢包且稳态 60-66MB/s。
+			minGap = 14.0e-6
+		}
 	}
 	if gap < minGap {
 		gap = minGap

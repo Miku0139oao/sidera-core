@@ -1706,8 +1706,9 @@ func (st *serverStream) Write(b []byte) (int, error) {
 			continue
 		}
 		reserve := 64
-		if st.sent < 1<<28 && s.sender.next < 1<<28 {
-			reserve = 32
+		if st.id < 1<<21 && st.sent < 1<<28 && s.sender.next < 1<<28 {
+			// worst-case own overhead: pn(4) + back(3) + frameMember(5) + frameData(11) = 23B
+			reserve = 24
 		}
 		n := min(len(b), s.server.budget-reserve)
 		if left := st.limit - st.sent; uint64(n) > left {
