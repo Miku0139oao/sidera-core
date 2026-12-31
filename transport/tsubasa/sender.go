@@ -59,13 +59,28 @@ type sender struct {
 	started     time.Time
 	sources     [][]byte
 	lossAt      time.Time
+	maxWin      int
 	// 为哪个累计确认缺口发过水位线探针、何时发的。
 	probeAck uint64
 	probeAt  time.Time
 }
 
+func (s *sender) limit() int {
+	if s.maxWin > 0 {
+		return s.maxWin
+	}
+	return sendWindow
+}
+
 func (s *sender) init() {
 	*s = sender{next: 1, acked: 1, window: 32, ssthresh: sendWindow, rto: initialRTT}
+}
+
+func (s *sender) initServer(maxWin int) {
+	if maxWin <= 0 {
+		maxWin = 4096
+	}
+	*s = sender{next: 1, acked: 1, window: 64, ssthresh: maxWin, maxWin: maxWin, rto: initialRTT}
 }
 
 func (s *sender) path(n int) byte {
@@ -90,7 +105,9 @@ func (s *sender) floor() uint64 {
 }
 
 func (s *sender) full() bool {
-	return len(s.pending) >= s.window || s.next-s.floor() >= 4096
+	lim := s.limit()
+	span := max(4096, lim*2)
+	return len(s.pending) >= s.window || s.next-s.floor() >= uint64(span)
 }
 
 func (s *sender) ack(t *ackReport, now time.Time) bool {
@@ -144,14 +161,15 @@ func (s *sender) grow(n int, now time.Time) {
 		}
 		return
 	}
+	lim := s.limit()
 	if s.window < s.ssthresh {
 		s.window += n
-		if s.window > sendWindow {
-			s.window = sendWindow
+		if s.window > lim {
+			s.window = lim
 		}
 		return
 	}
-	if s.window >= sendWindow {
+	if s.window >= lim {
 		s.cubicCredit = 0
 		return
 	}
@@ -181,8 +199,8 @@ func (s *sender) grow(n int, now time.Time) {
 	if inc := int(s.cubicCredit); inc > 0 {
 		s.cubicCredit -= float64(inc)
 		s.window += inc
-		if s.window > sendWindow {
-			s.window = sendWindow
+		if s.window > lim {
+			s.window = lim
 		}
 	}
 }
@@ -230,8 +248,8 @@ func (s *sender) paceUpdate() {
 		packets = 1
 	}
 	gap := s.minRTT.Seconds() / packets
-	if gap < 20e-6 {
-		gap = 20e-6
+	if gap < 5e-6 {
+		gap = 5e-6
 	}
 	s.paceGap = time.Duration(gap * float64(time.Second))
 }
@@ -298,7 +316,7 @@ func (s *sender) queue(f streamFrame, fec bool, budget int, now time.Time, emit 
 			return errSendWindow
 		}
 	}
-	if len(s.pending) >= sendWindow+controlReserve || s.next-s.floor() >= 1<<15 || s.next >= math.MaxUint64-16 {
+	if len(s.pending) >= s.limit()+controlReserve || s.next-s.floor() >= 1<<15 || s.next >= math.MaxUint64-16 {
 		return errSendWindow
 	}
 	if len(f.data) > budget {

@@ -31,7 +31,8 @@ const (
 	defaultServerStreamWindow = 8 << 20
 	defaultServerIdleTimeout  = 90 * time.Second
 	defaultServerMaxSessions  = 64
-	serverOutQueueCap         = 2048
+	serverOutQueueCap         = 4096
+	serverMaxSendWindow       = 4096
 )
 
 var serverFramePool = sync.Pool{
@@ -482,11 +483,15 @@ type serverSession struct {
 	initialKeys *sessionKeys
 	kem         *serverKEMState
 	keys        *sessionKeys
+	keysPtr     atomic.Pointer[sessionKeys]
 	started     bool
 	err         error
 	done        chan struct{}
 	out         chan serverOutgoing
 	wake        chan struct{}
+	waiters     int
+	paceTimer   *time.Timer
+	paceBusy    bool
 	closeWG     sync.WaitGroup
 
 	pathAddrs   [16]net.Addr
@@ -522,7 +527,7 @@ func newServerSession(srv *Server, id uint32, caps uint64, addr net.Addr, now ti
 		caps:     caps,
 		done:     make(chan struct{}),
 		out:      make(chan serverOutgoing, serverOutQueueCap),
-		wake:     make(chan struct{}, 1),
+		wake:     make(chan struct{}),
 		lastRecv: now,
 		ackEvery: defaultAckEvery,
 		ackDelay: defaultAckDelay,
@@ -531,7 +536,7 @@ func newServerSession(srv *Server, id uint32, caps uint64, addr net.Addr, now ti
 		connMax:  srv.cfg.ConnWindow,
 	}
 	s.pathAddrs[0] = addr
-	s.sender.init()
+	s.sender.initServer(serverMaxSendWindow)
 	s.sender.fec = srv.cfg.FEC
 	return s
 }
@@ -541,6 +546,9 @@ func (s *serverSession) start() {
 	if s.started || s.err != nil {
 		s.mu.Unlock()
 		return
+	}
+	if s.keys != nil {
+		s.keysPtr.Store(s.keys)
 	}
 	s.started = true
 	s.closeWG.Add(2)
@@ -599,6 +607,7 @@ func (s *serverSession) handlePacket(pkt []byte, addr net.Addr, now time.Time) {
 		}
 		if s.keys == nil {
 			s.keys = pqKeys
+			s.keysPtr.Store(pqKeys)
 			s.kem = nil
 			s.initialKeys = nil
 			s.pathAddrs[path] = addr
@@ -844,9 +853,9 @@ func (s *serverSession) handleDataFrameLocked(path byte, counter uint64, frame [
 }
 
 func (s *serverSession) notify() {
-	select {
-	case s.wake <- struct{}{}:
-	default:
+	if s.waiters > 0 {
+		close(s.wake)
+		s.wake = make(chan struct{})
 	}
 }
 
@@ -921,6 +930,11 @@ func (s *serverSession) emitLocked(own []byte) error {
 	select {
 	case s.out <- serverOutgoing{path: path, frame: frame, poolBuf: bp, addr: addr}:
 	default:
+		// Put control/data back-pressure on writeLoop drain rather than losing state.
+		if own[0] != 0 {
+			serverFramePool.Put(bp)
+			return errSendWindow
+		}
 		serverFramePool.Put(bp)
 	}
 	return s.err
@@ -932,9 +946,12 @@ func (s *serverSession) writeLoop() {
 		case <-s.done:
 			return
 		case p := <-s.out:
-			s.mu.Lock()
-			keys := s.keys
-			s.mu.Unlock()
+			if len(s.out) == cap(s.out)*3/4-1 {
+				s.mu.Lock()
+				s.notify()
+				s.mu.Unlock()
+			}
+			keys := s.keysPtr.Load()
 			if keys == nil {
 				if p.poolBuf != nil {
 					serverFramePool.Put(p.poolBuf)
@@ -1000,6 +1017,9 @@ func (s *serverSession) shutdown(err error) {
 	}
 	for _, pc := range s.udpFlows {
 		pc.dropLocked(err)
+	}
+	if s.paceTimer != nil {
+		s.paceTimer.Stop()
 	}
 	s.notify()
 	s.mu.Unlock()
@@ -1136,16 +1156,69 @@ func (s *serverSession) lateDataLocked(f streamFrame) {
 func (s *serverSession) waitLocked(timeout <-chan struct{}) error {
 	wake := s.wake
 	done := s.done
+	s.waiters++
 	s.mu.Unlock()
-	defer s.mu.Lock()
+	var err error
 	select {
 	case <-wake:
-		return nil
 	case <-done:
-		return net.ErrClosed
+		err = net.ErrClosed
 	case <-timeout:
-		return os.ErrDeadlineExceeded
+		err = os.ErrDeadlineExceeded
 	}
+	s.mu.Lock()
+	s.waiters--
+	if s.err != nil {
+		return s.err
+	}
+	return err
+}
+
+func (s *serverSession) waitPaceLocked(d time.Duration, timeout <-chan struct{}) error {
+	var timer *time.Timer
+	reused := false
+	if !s.paceBusy {
+		if s.paceTimer == nil {
+			s.paceTimer = time.NewTimer(d)
+		} else {
+			if !s.paceTimer.Stop() {
+				select {
+				case <-s.paceTimer.C:
+				default:
+				}
+			}
+			s.paceTimer.Reset(d)
+		}
+		timer = s.paceTimer
+		s.paceBusy = true
+		reused = true
+	} else {
+		timer = time.NewTimer(d)
+	}
+	wake := s.wake
+	done := s.done
+	s.waiters++
+	s.mu.Unlock()
+	var err error
+	select {
+	case <-wake:
+	case <-timer.C:
+	case <-done:
+		err = net.ErrClosed
+	case <-timeout:
+		err = os.ErrDeadlineExceeded
+	}
+	s.mu.Lock()
+	s.waiters--
+	if reused {
+		s.paceBusy = false
+	} else {
+		timer.Stop()
+	}
+	if s.err != nil {
+		return s.err
+	}
+	return err
 }
 
 type serverStream struct {
@@ -1262,6 +1335,12 @@ func (st *serverStream) Write(b []byte) (int, error) {
 			}
 			continue
 		}
+		if wait := s.sender.paceWait(time.Now()); wait > 0 {
+			if err := s.waitPaceLocked(wait, timeout); err != nil {
+				return written, err
+			}
+			continue
+		}
 		n := min(len(b), s.server.budget-64)
 		if left := st.limit - st.sent; uint64(n) > left {
 			n = int(left)
@@ -1270,6 +1349,12 @@ func (st *serverStream) Write(b []byte) (int, error) {
 			n = int(left)
 		}
 		if err := s.sendFrameLocked(streamFrame{kind: frameData, id: st.id, offset: st.sent, data: b[:n]}); err != nil {
+			if errors.Is(err, errSendWindow) {
+				if werr := s.waitLocked(timeout); werr != nil {
+					return written, werr
+				}
+				continue
+			}
 			return written, err
 		}
 		st.sent += uint64(n)
