@@ -67,6 +67,8 @@ type sender struct {
 	// 为哪个累计确认缺口发过水位线探针、何时发的。
 	probeAck uint64
 	probeAt  time.Time
+	// 突发丢包恢复期：避免每 RTT 仅补发 16 包导致秒级停顿，按 5ms 节拍波次推进。
+	retxNext uint64
 
 	// serverMode short-window loss tracking
 	serverLossPkts uint64
@@ -157,6 +159,7 @@ func (s *sender) ack(t *ackReport, now time.Time) bool {
 	// 累计确认越过恢复点后离开恢复期；恢复期内不增窗，结束后交给 CUBIC。
 	if s.recovery != 0 && s.acked > s.recovery {
 		s.recovery = 0
+		s.retxNext = 0
 	}
 	n := 0
 	for n < len(s.pending) && s.pending[n].pn < t.next {
@@ -605,6 +608,34 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 		}
 	}
 	if !s.due(head, now) {
+		// 若已在恢复期内且队首已重传过（等待 1 RTT 返回），继续按 64 包/5ms 波次补发
+		// 后续同样超时的未重传包，避免数百包突发尾丢被 retryBatch=16 拖成 1-11 秒停顿。
+		if s.serverMode && s.recovery != 0 && s.acked >= head.pn && head.retries > 0 && s.retxNext > head.pn {
+			sent := 0
+			limit := min(len(s.pending), 512)
+			for i := 1; i < limit && sent < 64; i++ {
+				p := &s.pending[i]
+				if p.pn < s.retxNext || p.retries != 0 || !s.due(p, now) {
+					continue
+				}
+				var err error
+				if s.emitBuf != nil && p.token != nil {
+					err = s.emitBuf(p.own, p.token)
+				} else {
+					err = emit(p.own)
+				}
+				if err != nil {
+					if errors.Is(err, errSendWindow) {
+						return true, nil
+					}
+					return false, err
+				}
+				p.sent, p.retries = now, p.retries+1
+				s.retxNext = p.pn + 1
+				sent++
+				s.serverLossPkts++
+			}
+		}
 		return true, nil
 	}
 	if head.retries >= 8 {
@@ -618,13 +649,17 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 	// 仅在最早缺口附近补发超时候选。累计 ACK 不前进时不向后扫描，
 	// 已补发的候选只有成为队首后才能再次重传。
 	batch := retryBatch
-	if s.serverMode && !s.queued() {
-		batch = 8
+	if s.serverMode {
+		batch = 64
+		if !s.queued() {
+			batch = 16
+		}
 	}
 	n := min(len(s.pending), batch)
 	if s.acked < head.pn {
 		n = 1
 	}
+	lastSentPN := head.pn
 	for i := 0; i < n; i++ {
 		p := &s.pending[i]
 		if i != 0 && (p.retries != 0 || !s.due(p, now)) {
@@ -637,12 +672,21 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 			err = emit(p.own)
 		}
 		if err != nil {
+			if s.serverMode && errors.Is(err, errSendWindow) {
+				break
+			}
 			return false, err
 		}
 		p.sent, p.retries = now, p.retries+1
+		lastSentPN = p.pn
 		if s.serverMode {
 			s.serverLossPkts++
 		}
+	}
+	if s.serverMode && s.acked >= head.pn {
+		s.retxNext = lastSentPN + 1
+	} else {
+		s.retxNext = 0
 	}
 	// 前面的数据报或修复包可能已丢。重发的 own 不能改，用新包通告最新下界。
 	if s.acked < head.pn && s.first == 0 {
