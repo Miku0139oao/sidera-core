@@ -67,10 +67,12 @@ type Server struct {
 	done    chan struct{}
 	closeWG sync.WaitGroup
 
-	mu       sync.RWMutex
-	sessions sync.Map // map[uint32]*serverSession
-	numSess  atomic.Int64
-	closed   bool
+	mu          sync.RWMutex
+	sessions    sync.Map // map[uint32]*serverSession
+	numSess     atomic.Int64
+	seenInitMu  sync.Mutex
+	seenInitPub map[[32]byte]time.Time
+	closed      bool
 }
 
 func NewServer(ctx context.Context, conn net.PacketConn, cfg ServerConfig) (*Server, error) {
@@ -122,7 +124,7 @@ func NewServer(ctx context.Context, conn net.PacketConn, cfg ServerConfig) (*Ser
 		mask = packetMask{block: block, tls: cfg.ObfsPrefix == "tls"}
 	}
 
-	budget := cfg.MTU - 28 - 12 - 16 - 7
+	budget := cfg.MTU - 28 - 7
 	if cfg.Obfs {
 		budget -= 17
 	}
@@ -132,14 +134,15 @@ func NewServer(ctx context.Context, conn net.PacketConn, cfg ServerConfig) (*Ser
 
 	sCtx, cancel := context.WithCancel(ctx)
 	s := &Server{
-		cfg:    cfg,
-		conn:   conn,
-		psk:    psk,
-		mask:   mask,
-		budget: budget,
-		ctx:    sCtx,
-		cancel: cancel,
-		done:   make(chan struct{}),
+		cfg:         cfg,
+		conn:        conn,
+		psk:         psk,
+		mask:        mask,
+		budget:      budget,
+		ctx:         sCtx,
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		seenInitPub: make(map[[32]byte]time.Time),
 	}
 	if udp, ok := conn.(interface {
 		SetReadBuffer(int) error
@@ -239,6 +242,13 @@ func (s *Server) reapLoop() {
 			for _, sess := range expired {
 				sess.shutdown(os.ErrDeadlineExceeded)
 			}
+			s.seenInitMu.Lock()
+			for k, exp := range s.seenInitPub {
+				if now.After(exp) {
+					delete(s.seenInitPub, k)
+				}
+			}
+			s.seenInitMu.Unlock()
 		}
 	}
 }
@@ -314,6 +324,25 @@ func (s *Server) handleInit(pkt []byte, addr net.Addr, now time.Time) {
 	if caps&capStreams == 0 {
 		return
 	}
+
+	var ephKey [32]byte
+	copy(ephKey[:], clientPub)
+	s.seenInitMu.Lock()
+	if exp, dup := s.seenInitPub[ephKey]; dup && now.Before(exp) {
+		s.seenInitMu.Unlock()
+		return
+	}
+	if len(s.seenInitPub) >= 4096 {
+		for k, exp := range s.seenInitPub {
+			if now.After(exp) {
+				delete(s.seenInitPub, k)
+			}
+		}
+	}
+	if len(s.seenInitPub) < 4096 {
+		s.seenInitPub[ephKey] = now.Add(240 * time.Second)
+	}
+	s.seenInitMu.Unlock()
 
 	serverKey, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
@@ -460,8 +489,9 @@ type serverSession struct {
 	wake        chan struct{}
 	closeWG     sync.WaitGroup
 
-	pathAddrs [16]net.Addr
-	token     uint32
+	pathAddrs   [16]net.Addr
+	pathHighest [16]uint64
+	token       uint32
 	hasToken  bool
 	lastRecv  time.Time
 
@@ -748,9 +778,12 @@ func buildKEMPacket(keys *sessionKeys, path, kind, n, index byte, seed uint32, d
 	return keys.seal(path, frame)
 }
 
-func (s *serverSession) handleDataFrameLocked(path byte, _ uint64, frame []byte, addr net.Addr, now time.Time) {
+func (s *serverSession) handleDataFrameLocked(path byte, counter uint64, frame []byte, addr net.Addr, now time.Time) {
 	s.lastRecv = now
-	s.pathAddrs[path] = addr
+	if counter >= s.pathHighest[path] {
+		s.pathHighest[path] = counter
+		s.pathAddrs[path] = addr
+	}
 	kind := frame[0] & 0x3f
 	if frame[0]&0x80 != 0 {
 		end := len(frame) - 2
