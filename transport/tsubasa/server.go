@@ -1006,7 +1006,7 @@ func (s *serverSession) handleDataFrameLocked(path byte, counter uint64, frame [
 			// than waiting for the 5ms tick and end-of-stripe.
 			if t != nil && len(s.sender.pending) > 0 {
 				headPN := s.sender.pending[0].pn
-				if s.sender.acked < headPN && t.largest > headPN+stripeSize && s.sender.probeAck != s.sender.acked &&
+				if s.sender.acked < headPN && t.largest > headPN+uint64(s.sender.stripeLen()) && s.sender.probeAck != s.sender.acked &&
 					(s.sender.first == 0 || s.sender.next-s.sender.first < receiveStripeSpan-16) {
 					_ = s.sender.probe(now, s.emitLocked, headPN)
 				}

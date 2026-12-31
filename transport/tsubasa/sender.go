@@ -80,10 +80,28 @@ type sender struct {
 }
 
 func (s *sender) limit() int {
+	lim := sendWindow
 	if s.maxWin > 0 {
-		return s.maxWin
+		lim = s.maxWin
 	}
-	return sendWindow
+	if s.serverMode && s.minRTT > 0 {
+		// 短 RTT 链路（如 HK minRTT=11ms）不应沿用 4096 窗口（≈6× BDP），
+		// 以 80,000 data pps (~109 MB/s goodput) × minRTT 作为窗口上限：
+		// HK 11ms 得 880 包（杜绝 2575/4096 爆发尾丢），SG 51ms 得 4080≈4096 不受影响。
+		if bdpCap := max(800, int(80000*s.minRTT.Seconds())); bdpCap < lim {
+			lim = bdpCap
+		}
+	}
+	return lim
+}
+
+func (s *sender) stripeLen() int {
+	if s.serverMode && s.fecAlways {
+		// 服务端常开 FEC 时使用 16 数据包 + 2 修复包（+12.5% 开销，相比 2/8 减半），
+		// 仍可 0-RTT 恢复任意单包丢失，1..16 相邻源对对 seed 0/1 均线性独立。
+		return 16
+	}
+	return stripeSize
 }
 
 func (s *sender) init() {
@@ -322,7 +340,8 @@ func (s *sender) paceUpdate() {
 	}
 	packets := float64(s.window)
 	if s.fec {
-		packets *= float64(stripeSize+2) / stripeSize
+		sl := float64(s.stripeLen())
+		packets *= (sl + 2) / sl
 	}
 	if s.serverMode && s.queued() {
 		// 排队延迟抬头时轻微放慢发送节奏（不剧砍窗口），提前排空队列避免尾部突发丢包。
@@ -471,7 +490,7 @@ func (s *sender) queue(f streamFrame, fec bool, budget int, now time.Time, emit 
 	} else if tok != nil && s.releaseBuf != nil {
 		s.releaseBuf(tok)
 	}
-	if fec && len(s.sources) >= 2*stripeSize {
+	if fec && len(s.sources) >= 2*s.stripeLen() {
 		_ = s.flush(emit, now, true)
 		return nil
 	}
