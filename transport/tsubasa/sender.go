@@ -88,9 +88,10 @@ func (s *sender) limit() int {
 	}
 	if s.serverMode && s.minRTT > 0 {
 		// 短 RTT 链路（如 HK minRTT=11ms）不应沿用 4096 窗口（≈6× BDP），
-		// 以 80,000 data pps (~109 MB/s goodput) × minRTT 作为窗口上限：
-		// HK 11ms 得 880 包（杜绝 2575/4096 爆发尾丢），SG 51ms 得 4080≈4096 不受影响。
-		if bdpCap := max(800, int(80000*s.minRTT.Seconds())); bdpCap < lim {
+		// 以 95,000 data pps (~130 MB/s goodput) × minRTT 作为窗口上限：
+		// HK 11ms 得 1045 包（仍远低于 2575 爆发线，又留足冲向 60-65MB/s 的余量）；
+		// SG 51ms 得 4845 -> 4096 完全不受影响。
+		if bdpCap := max(800, int(95000*s.minRTT.Seconds())); bdpCap < lim {
 			lim = bdpCap
 		}
 	}
@@ -98,9 +99,9 @@ func (s *sender) limit() int {
 }
 
 func (s *sender) stripeLen() int {
-	if s.serverMode && s.fecAlways {
-		// 服务端常开 FEC 时使用 16 数据包 + 2 修复包（+12.5% 开销，相比 2/8 减半），
-		// 仍可 0-RTT 恢复任意单包丢失，1..16 相邻源对对 seed 0/1 均线性独立。
+	if s.serverMode && s.fecAlways && s.minRTT > 0 && s.minRTT < 30*time.Millisecond {
+		// 低 RTT 链路（如 HK ~11-17ms）采用 2/16（+12.5% 开销）提升有效吞吐；
+		// 较高 RTT 链路（如 SG ~51ms）维持 2/8（+25% 开销），将双包撞带概率降至约 1/3.4。
 		return 16
 	}
 	return stripeSize
@@ -608,12 +609,13 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 		}
 	}
 	if !s.due(head, now) {
-		// 若已在恢复期内且队首已重传过（等待 1 RTT 返回），继续按 64 包/5ms 波次补发
-		// 后续同样超时的未重传包，避免数百包突发尾丢被 retryBatch=16 拖成 1-11 秒停顿。
+		// 若已在恢复期内且队首已重传过（等待 1 RTT 返回），继续按 32 包/5ms 波次补发
+		// 后续同样超时的未重传包，避免数百包突发尾丢被 retryBatch=16 拖成 1-11 秒停顿，
+		// 同时避免 64 包波次引发二次突发与虚增 serverLossPkts。
 		if s.serverMode && s.recovery != 0 && s.acked >= head.pn && head.retries > 0 && s.retxNext > head.pn {
 			sent := 0
 			limit := min(len(s.pending), 512)
-			for i := 1; i < limit && sent < 64; i++ {
+			for i := 1; i < limit && sent < 32; i++ {
 				p := &s.pending[i]
 				if p.pn < s.retxNext || p.retries != 0 || !s.due(p, now) {
 					continue
@@ -633,6 +635,8 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 				p.sent, p.retries = now, p.retries+1
 				s.retxNext = p.pn + 1
 				sent++
+			}
+			if sent > 0 {
 				s.serverLossPkts++
 			}
 		}
@@ -650,7 +654,7 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 	// 已补发的候选只有成为队首后才能再次重传。
 	batch := retryBatch
 	if s.serverMode {
-		batch = 64
+		batch = 32
 		if !s.queued() {
 			batch = 16
 		}
@@ -660,6 +664,7 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 		n = 1
 	}
 	lastSentPN := head.pn
+	sentAny := 0
 	for i := 0; i < n; i++ {
 		p := &s.pending[i]
 		if i != 0 && (p.retries != 0 || !s.due(p, now)) {
@@ -679,9 +684,10 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 		}
 		p.sent, p.retries = now, p.retries+1
 		lastSentPN = p.pn
-		if s.serverMode {
-			s.serverLossPkts++
-		}
+		sentAny++
+	}
+	if s.serverMode && sentAny > 0 {
+		s.serverLossPkts++
 	}
 	if s.serverMode && s.acked >= head.pn {
 		s.retxNext = lastSentPN + 1
