@@ -87,11 +87,10 @@ func (s *sender) limit() int {
 		lim = s.maxWin
 	}
 	if s.serverMode && s.minRTT > 0 {
-		// 短 RTT 链路（如 HK minRTT=11ms）不应沿用 4096 窗口（≈6× BDP），
-		// 以 95,000 data pps (~130 MB/s goodput) × minRTT 作为窗口上限：
-		// HK 11ms 得 1045 包（仍远低于 2575 爆发线，又留足冲向 60-65MB/s 的余量）；
-		// SG 51ms 得 4845 -> 4096 完全不受影响。
-		if bdpCap := max(800, int(95000*s.minRTT.Seconds())); bdpCap < lim {
+		// HK live TSB_DIAG 确认 win=889-939 (pace=12.2-13.0us) 跑在 ~64MB/s 零重传甜蜜点，
+		// 一旦冲到 1170-1238 (pace=9.5-9.85us) 立即触发 29 次恢复/4086 次重传。
+		// 72,000 * minRTT：HK 12ms=864、13ms=936、14ms=1008；SG 51ms=3672（~79MB/s goodput w/ 2/8）。
+		if bdpCap := max(800, int(72000*s.minRTT.Seconds())); bdpCap < lim {
 			lim = bdpCap
 		}
 	}
@@ -357,7 +356,7 @@ func (s *sender) paceUpdate() {
 	gap := s.minRTT.Seconds() / packets
 	minGap := 5e-6
 	if s.serverMode {
-		minGap = 9.5e-6 // ~105kpps (~115MB/s goodput w/ FEC); zero effect on >=50ms RTT, prevents short-RTT bursts
+		minGap = 11.5e-6 // ~87kpps (~95MB/s goodput w/ 2/16 FEC, ~88MB/s w/ 2/8); prevents HK 9.5us burst cliff
 	}
 	if gap < minGap {
 		gap = minGap
