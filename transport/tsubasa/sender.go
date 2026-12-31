@@ -180,19 +180,18 @@ func (s *sender) ack(t *ackReport, now time.Time) bool {
 		} else {
 			s.rateAcked += uint64(n)
 			minSpan := max(s.minRTT/2, 5*time.Millisecond)
-			if s.rateAcked >= 32 {
+			if s.rateAcked >= 128 {
 				if elapsed := now.Sub(s.rateStart); elapsed >= minSpan {
 					pps := float64(s.rateAcked) / elapsed.Seconds()
 					if s.fec {
 						pps *= float64(stripeSize+2) / stripeSize
 					}
-					// Decay stale peak gently after 2s so changing WAN capacity isn't locked forever.
-					if s.maxWirePPS == 0 || pps >= s.maxWirePPS || now.Sub(s.maxWireAt) > 2*time.Second {
-						if pps < s.maxWirePPS {
-							s.maxWirePPS = s.maxWirePPS*0.7 + pps*0.3
-						} else {
-							s.maxWirePPS = pps
-						}
+					if pps >= s.maxWirePPS {
+						s.maxWirePPS = pps
+						s.maxWireAt = now
+					} else if s.queued() && now.Sub(s.maxWireAt) > 2*time.Second && s.window >= 256 {
+						// 仅在真实排队且已满窗饱和时才缓慢下调峰值，避免慢启动或空闲后的小样本自我限速。
+						s.maxWirePPS = s.maxWirePPS*0.85 + pps*0.15
 						s.maxWireAt = now
 					}
 					s.rateStart = now
@@ -315,7 +314,7 @@ func (s *sender) enterRecovery(now time.Time) {
 	}
 	s.wmax = w
 	nw := min(max(int(w*beta), minWin), s.window)
-	if s.serverMode && s.queued() && s.maxWirePPS > 0 && s.minRTT > 0 {
+	if s.serverMode && s.queued() && s.maxWirePPS >= 25000 && s.minRTT > 0 {
 		// 排队丢包时直接对齐实测交付速率的 BDP，避免短 RTT 链路（如 HK 11ms）
 		// 从高窗口逐级砍半引发上千次重传风暴。
 		fecFactor := 1.0
@@ -377,25 +376,28 @@ func (s *sender) paceUpdate() {
 		packets = 1
 	}
 	gap := s.minRTT.Seconds() / packets
-	if s.serverMode && s.maxWirePPS > 0 {
+	if s.serverMode && s.maxWirePPS >= 25000 {
 		// 避免短 RTT 大窗口（如 HK minRTT=11ms, win=2575）把 paceGap 压到 5us (274MB/s)
-		// 直接打爆 ISP 队列；允许 1.20× 实测交付速率供慢启动与探测向上生长。
+		// 直接打爆 ISP 队列；慢启动允许 2× 实测交付速率翻倍，仅在排队或避让阶段限速。
 		headroom := 1.20
 		if s.window < s.ssthresh {
-			// 慢启动阶段允许 2× 实测交付速率以保持正常翻倍起跑，避免起跑被 1.2× 拖慢。
 			headroom = 2.0
 		}
 		if s.queued() {
 			headroom = 0.95
 		}
-		if capPPS := max(s.maxWirePPS*headroom, 10000); capPPS > 0 {
+		if capPPS := max(s.maxWirePPS*headroom, 25000); capPPS > 0 {
 			if capGap := 1.0 / capPPS; capGap > gap {
 				gap = capGap
 			}
 		}
 	}
-	if gap < 5e-6 {
-		gap = 5e-6
+	minGap := 5e-6
+	if s.serverMode {
+		minGap = 9e-6 // ~111kpps (~120MB/s goodput w/ FEC), prevents 274MB/s short-RTT bursts
+	}
+	if gap < minGap {
+		gap = minGap
 	}
 	s.paceGap = time.Duration(gap * float64(time.Second))
 }

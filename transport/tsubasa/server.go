@@ -1822,7 +1822,10 @@ func (pc *serverPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	case <-timeout:
 		return 0, nil, os.ErrDeadlineExceeded
 	case data := <-pc.input:
-		return copy(p, data), s.pathAddrs[0], nil
+		s.mu.Lock()
+		addr := s.pathAddrs[0]
+		s.mu.Unlock()
+		return copy(p, data), addr, nil
 	}
 }
 
