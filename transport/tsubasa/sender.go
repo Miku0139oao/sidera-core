@@ -34,6 +34,7 @@ type sentPacket struct {
 	own     []byte
 	sent    time.Time
 	retries int
+	token   any
 }
 
 type sender struct {
@@ -58,11 +59,18 @@ type sender struct {
 	first       uint64
 	started     time.Time
 	sources     [][]byte
+	stripeRefs  []any
 	lossAt      time.Time
 	maxWin      int
 	// 为哪个累计确认缺口发过水位线探针、何时发的。
 	probeAck uint64
 	probeAt  time.Time
+
+	// Optional server-side buffer pooling hooks (leave nil on Client).
+	allocBuf   func(size int) (buf []byte, headroom int, token any)
+	retainBuf  func(token any)
+	releaseBuf func(token any)
+	emitBuf    func(own []byte, token any) error
 }
 
 func (s *sender) limit() int {
@@ -146,10 +154,37 @@ func (s *sender) ack(t *ackReport, now time.Time) bool {
 	}
 	s.paceUpdate()
 	for i := 0; i < n; i++ {
+		if s.pending[i].token != nil && s.releaseBuf != nil {
+			s.releaseBuf(s.pending[i].token)
+		}
 		s.pending[i] = sentPacket{}
 	}
 	s.pending = s.pending[n:]
 	return true
+}
+
+func (s *sender) clearStripe() {
+	if s.releaseBuf != nil {
+		for _, tok := range s.stripeRefs {
+			s.releaseBuf(tok)
+		}
+	}
+	clear(s.stripeRefs)
+	s.stripeRefs = s.stripeRefs[:0]
+	s.sources, s.first = nil, 0
+}
+
+func (s *sender) releaseAll() {
+	if s.releaseBuf != nil {
+		for i := range s.pending {
+			if s.pending[i].token != nil {
+				s.releaseBuf(s.pending[i].token)
+			}
+			s.pending[i] = sentPacket{}
+		}
+	}
+	s.pending = s.pending[:0]
+	s.clearStripe()
 }
 
 // grow 按确认的包数增窗：ssthresh 以下慢启动翻倍，之上按 CUBIC 增长。
@@ -327,7 +362,15 @@ func (s *sender) queue(f streamFrame, fec bool, budget int, now time.Time, emit 
 		s.lossAt = now
 	}
 	pn := s.next
-	own := appendFrameInts(make([]byte, 0, len(f.data)+48), pn, pn-s.floor())
+	var own []byte
+	var tok any
+	if s.allocBuf != nil {
+		raw, head, t := s.allocBuf(len(f.data) + 48)
+		own = appendFrameInts(raw[head:head], pn, pn-s.floor())
+		tok = t
+	} else {
+		own = appendFrameInts(make([]byte, 0, len(f.data)+48), pn, pn-s.floor())
+	}
 	if fec {
 		if s.first == 0 {
 			s.first, s.started = pn, now
@@ -336,21 +379,39 @@ func (s *sender) queue(f streamFrame, fec bool, budget int, now time.Time, emit 
 	}
 	own = appendStreamFrame(own, f)
 	if len(own) > budget {
+		if tok != nil && s.releaseBuf != nil {
+			s.releaseBuf(tok)
+		}
 		return errStreamPacket
 	}
-	if err := emit(own); err != nil {
+	var err error
+	if s.emitBuf != nil && tok != nil {
+		err = s.emitBuf(own, tok)
+	} else {
+		err = emit(own)
+	}
+	if err != nil {
+		if tok != nil && s.releaseBuf != nil {
+			s.releaseBuf(tok)
+		}
 		return err
 	}
 	s.next++
-	if f.kind != frameDatagram {
-		s.pending = append(s.pending, sentPacket{pn: pn, own: own, sent: now})
-	}
 	if fec {
 		mid := (len(own) + 1) / 2
 		s.sources = append(s.sources, own[:mid], own[mid:])
-		if len(s.sources) == 2*stripeSize {
-			return s.flush(emit, now, true)
+		if tok != nil && s.retainBuf != nil {
+			s.retainBuf(tok)
+			s.stripeRefs = append(s.stripeRefs, tok)
 		}
+	}
+	if f.kind != frameDatagram {
+		s.pending = append(s.pending, sentPacket{pn: pn, own: own, sent: now, token: tok})
+	} else if tok != nil && s.releaseBuf != nil {
+		s.releaseBuf(tok)
+	}
+	if fec && len(s.sources) == 2*stripeSize {
+		return s.flush(emit, now, true)
 	}
 	return nil
 }
@@ -360,7 +421,7 @@ func (s *sender) queue(f streamFrame, fec bool, budget int, now time.Time, emit 
 // 完整的条带只在最近有重传（fecHold 内）时加送修复，干净路径省下固定开销。
 func (s *sender) flush(emit func([]byte) error, now time.Time, full bool) error {
 	if full && now.Sub(s.lossAt) > fecHold {
-		s.sources, s.first = nil, 0
+		s.clearStripe()
 		return nil
 	}
 	// 种子 0、1 在八个相邻源对上均线性独立，可恢复任一完整成员。
@@ -373,7 +434,7 @@ func (s *sender) flush(emit func([]byte) error, now time.Time, full bool) error 
 		}
 		s.next++
 	}
-	s.sources, s.first = nil, 0
+	s.clearStripe()
 	return nil
 }
 
@@ -468,7 +529,13 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 		if i != 0 && (p.retries != 0 || !s.due(p, now)) {
 			continue
 		}
-		if err := emit(p.own); err != nil {
+		var err error
+		if s.emitBuf != nil && p.token != nil {
+			err = s.emitBuf(p.own, p.token)
+		} else {
+			err = emit(p.own)
+		}
+		if err != nil {
 			return false, err
 		}
 		p.sent, p.retries = now, p.retries+1

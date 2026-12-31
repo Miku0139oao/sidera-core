@@ -37,11 +37,38 @@ const (
 	serverPacketBufCap        = 2048
 )
 
+const serverFrameHeadroom = 7
+
+type pooledFrame struct {
+	buf    []byte
+	refs   atomic.Int32
+	framed bool
+}
+
+func (pf *pooledFrame) retain() {
+	pf.refs.Add(1)
+}
+
+func (pf *pooledFrame) release() {
+	if pf.refs.Add(-1) == 0 && cap(pf.buf) == serverPacketBufCap {
+		pf.framed = false
+		pf.buf = pf.buf[:0]
+		serverFramePool.Put(pf)
+	}
+}
+
+func getPooledFrame() *pooledFrame {
+	pf := serverFramePool.Get().(*pooledFrame)
+	pf.refs.Store(1)
+	pf.framed = false
+	pf.buf = pf.buf[:0]
+	return pf
+}
+
 var (
 	serverFramePool = sync.Pool{
 		New: func() any {
-			b := make([]byte, 0, serverPacketBufCap)
-			return &b
+			return &pooledFrame{buf: make([]byte, 0, serverPacketBufCap)}
 		},
 	}
 	serverPacketPool = sync.Pool{
@@ -55,7 +82,9 @@ var (
 // sealAndWrapInto encrypts frame directly into dst (starting at offset 17 when
 // mask is active) and applies the obfuscation header/CTR in place — zero extra
 // heap allocations and zero intermediate copy between AEAD Seal and obfs wrap.
-func sealAndWrapInto(dst []byte, keys *sessionKeys, mask packetMask, path byte, frame []byte) ([]byte, error) {
+// randHdr, when len >= 17, supplies the 17-byte CSPRNG header+nonce from a
+// per-writeLoop buffered reader so we avoid calling crypto/rand per packet.
+func sealAndWrapInto(dst []byte, keys *sessionKeys, mask packetMask, path byte, frame []byte, randHdr []byte) ([]byte, error) {
 	if int(path) >= len(keys.next) || len(frame) == 0 || (frame[0]&0x3f == kemFrameType) != keys.kemOnly {
 		return nil, errInvalidPacket
 	}
@@ -82,7 +111,9 @@ func sealAndWrapInto(dst []byte, keys *sessionKeys, mask packetMask, path byte, 
 	if mask.block == nil {
 		return out, nil
 	}
-	if _, err := rand.Read(dst[:17]); err != nil {
+	if len(randHdr) >= 17 {
+		copy(dst[:17], randHdr[:17])
+	} else if _, err := rand.Read(dst[:17]); err != nil {
 		return nil, err
 	}
 	if mask.tls {
@@ -93,6 +124,25 @@ func sealAndWrapInto(dst []byte, keys *sessionKeys, mask packetMask, path byte, 
 	copy(iv[:], dst[5:17])
 	cipher.NewCTR(mask.block, iv[:]).XORKeyStream(dst[17:], dst[17:])
 	return dst, nil
+}
+
+// randChunk refills a per-goroutine 4096-byte CSPRNG buffer once every 240
+// packets instead of calling crypto/rand.Read on every single packet.
+type randChunk struct {
+	buf [4096]byte
+	pos int
+}
+
+func (r *randChunk) next17() []byte {
+	if r.pos+17 > len(r.buf) {
+		if _, err := rand.Read(r.buf[:]); err != nil {
+			return nil
+		}
+		r.pos = 0
+	}
+	out := r.buf[r.pos : r.pos+17]
+	r.pos += 17
+	return out
 }
 
 type ServerConfig struct {
@@ -549,10 +599,10 @@ type serverKEMState struct {
 }
 
 type serverOutgoing struct {
-	path    byte
-	frame   []byte
-	poolBuf *[]byte
-	addr    net.Addr
+	path  byte
+	frame []byte
+	pf    *pooledFrame
+	addr  net.Addr
 }
 
 type serverSession struct {
@@ -569,8 +619,10 @@ type serverSession struct {
 	err         error
 	done        chan struct{}
 	out         chan serverOutgoing
+	outLen      atomic.Int32
 	wake        chan struct{}
 	waiters     int
+	waiterCount atomic.Int32
 	paceTimer   *time.Timer
 	paceBusy    bool
 	closeWG     sync.WaitGroup
@@ -619,6 +671,22 @@ func newServerSession(srv *Server, id uint32, caps uint64, addr net.Addr, now ti
 	s.pathAddrs[0] = addr
 	s.sender.initServer(serverMaxSendWindow)
 	s.sender.fec = srv.cfg.FEC
+	s.sender.allocBuf = func(size int) ([]byte, int, any) {
+		pf := getPooledFrame()
+		if cap(pf.buf) < serverFrameHeadroom+size {
+			pf.buf = make([]byte, serverFrameHeadroom+size)
+		} else {
+			pf.buf = pf.buf[:serverFrameHeadroom+size]
+		}
+		return pf.buf, serverFrameHeadroom, pf
+	}
+	s.sender.retainBuf = func(tok any) {
+		tok.(*pooledFrame).retain()
+	}
+	s.sender.releaseBuf = func(tok any) {
+		tok.(*pooledFrame).release()
+	}
+	s.sender.emitBuf = s.emitTokenLocked
 	return s
 }
 
@@ -654,6 +722,19 @@ func (s *serverSession) announceWindowsLocked() {
 
 func (s *serverSession) handlePacket(pkt []byte, addr net.Addr, now time.Time) {
 	if len(pkt) < 12+1+16 {
+		return
+	}
+	// Lock-free fast path for established sessions (avoids 2 extra mutex locks per packet).
+	if keys := s.keysPtr.Load(); keys != nil {
+		path, c, frame, err := keys.open(pkt)
+		if err != nil {
+			return
+		}
+		s.mu.Lock()
+		if s.err == nil {
+			s.handleDataFrameLocked(path, c, frame, addr, now)
+		}
+		s.mu.Unlock()
 		return
 	}
 	counter := binary.BigEndian.Uint64(pkt[4:12])
@@ -979,8 +1060,27 @@ func (s *serverSession) sendAckLocked() {
 	if !s.hasToken {
 		return
 	}
-	report := appendStreamFrame(nil, streamFrame{kind: frameTally, tally: s.receiver.report(time.Now(), s.roundTrip())})
-	s.emitLocked(append(binary.AppendUvarint([]byte{0}, uint64(len(report))), report...))
+	var raw [256]byte
+	report := appendStreamFrame(raw[16:16], streamFrame{kind: frameTally, tally: s.receiver.report(time.Now(), s.roundTrip())})
+	n := len(report)
+	var hdrBuf [10]byte
+	hdr := binary.AppendUvarint(hdrBuf[:0], uint64(n))
+	// Build directly in a pooledFrame (headroom + 1-byte pn=0 + varint len + report).
+	pf := getPooledFrame()
+	need := serverFrameHeadroom + 1 + len(hdr) + n
+	if cap(pf.buf) < need {
+		pf.buf = make([]byte, need)
+	} else {
+		pf.buf = pf.buf[:need]
+	}
+	pf.buf[serverFrameHeadroom] = 0
+	copy(pf.buf[serverFrameHeadroom+1:], hdr)
+	copy(pf.buf[serverFrameHeadroom+1+len(hdr):], report)
+	pf.buf[0] = 0x0f
+	binary.BigEndian.PutUint16(pf.buf[1:], uint16(1+len(hdr)+n))
+	binary.BigEndian.PutUint32(pf.buf[3:], s.token)
+	pf.framed = true
+	s.enqueueOutLocked(pf.buf[serverFrameHeadroom:], pf, false)
 	s.pendingAck = 0
 	s.ackSince = time.Time{}
 }
@@ -992,6 +1092,28 @@ func (s *serverSession) sendFrameLocked(f streamFrame) error {
 	return s.sender.queue(f, s.server.cfg.FEC, s.server.budget, time.Now(), s.emitLocked)
 }
 
+func (s *serverSession) emitTokenLocked(own []byte, tok any) error {
+	if s.err != nil {
+		return s.err
+	}
+	if len(own) == 0 || len(own) > s.server.budget {
+		return errors.New("tsubasa: stream packet too large")
+	}
+	pf := tok.(*pooledFrame)
+	if len(pf.buf) >= serverFrameHeadroom+len(own) && &pf.buf[serverFrameHeadroom] == &own[0] {
+		if !pf.framed {
+			pf.buf[0] = 0x0f
+			binary.BigEndian.PutUint16(pf.buf[1:], uint16(len(own)))
+			binary.BigEndian.PutUint32(pf.buf[3:], s.token)
+			pf.buf = pf.buf[:serverFrameHeadroom+len(own)]
+			pf.framed = true
+		}
+		pf.retain()
+		return s.enqueueOutLocked(own, pf, true)
+	}
+	return s.emitLocked(own)
+}
+
 func (s *serverSession) emitLocked(own []byte) error {
 	if s.err != nil {
 		return s.err
@@ -999,34 +1121,40 @@ func (s *serverSession) emitLocked(own []byte) error {
 	if len(own) == 0 || len(own) > s.server.budget {
 		return errors.New("tsubasa: stream packet too large")
 	}
-	if own[0] != 0 {
+	pf := getPooledFrame()
+	need := serverFrameHeadroom + len(own)
+	if cap(pf.buf) < need {
+		pf.buf = make([]byte, need)
+	} else {
+		pf.buf = pf.buf[:need]
+	}
+	pf.buf[0] = 0x0f
+	binary.BigEndian.PutUint16(pf.buf[1:], uint16(len(own)))
+	binary.BigEndian.PutUint32(pf.buf[3:], s.token)
+	copy(pf.buf[serverFrameHeadroom:], own)
+	pf.framed = true
+	return s.enqueueOutLocked(own, pf, true)
+}
+
+func (s *serverSession) enqueueOutLocked(own []byte, pf *pooledFrame, checkPace bool) error {
+	if checkPace && own[0] != 0 {
 		s.sender.paceAccount(time.Now())
 	}
-	bp := serverFramePool.Get().(*[]byte)
-	frame := (*bp)[:0]
-	if cap(frame) < 7+len(own) {
-		frame = make([]byte, 7+len(own))
-	} else {
-		frame = frame[:7+len(own)]
-	}
-	frame[0] = 0x0f
-	binary.BigEndian.PutUint16(frame[1:], uint16(len(own)))
-	binary.BigEndian.PutUint32(frame[3:], s.token)
-	copy(frame[7:], own)
 	path := s.sender.path(1)
 	addr := s.pathAddrs[path]
 	if addr == nil {
 		addr = s.pathAddrs[0]
 	}
+	s.outLen.Add(1)
 	select {
-	case s.out <- serverOutgoing{path: path, frame: frame, poolBuf: bp, addr: addr}:
+	case s.out <- serverOutgoing{path: path, frame: pf.buf, pf: pf, addr: addr}:
 	default:
+		s.outLen.Add(-1)
+		pf.release()
 		// Put control/data back-pressure on writeLoop drain rather than losing state.
 		if own[0] != 0 {
-			serverFramePool.Put(bp)
 			return errSendWindow
 		}
-		serverFramePool.Put(bp)
 	}
 	return s.err
 }
@@ -1036,27 +1164,32 @@ func (s *serverSession) writeLoop() {
 		s.writeLoopBatch()
 		return
 	}
+	rc := randChunk{pos: 4096}
 	for {
 		select {
 		case <-s.done:
 			return
 		case p := <-s.out:
-			if len(s.out) <= cap(s.out)*3/4-1 {
+			if int(s.outLen.Add(-1)) <= cap(s.out)*3/4-1 && s.waiterCount.Load() > 0 {
 				s.mu.Lock()
 				s.notify()
 				s.mu.Unlock()
 			}
 			keys := s.keysPtr.Load()
 			if keys == nil {
-				if p.poolBuf != nil {
-					serverFramePool.Put(p.poolBuf)
+				if p.pf != nil {
+					p.pf.release()
 				}
 				continue
 			}
 			pb := serverPacketPool.Get().(*[]byte)
-			packet, err := sealAndWrapInto(*pb, keys, s.server.mask, p.path, p.frame)
-			if p.poolBuf != nil {
-				serverFramePool.Put(p.poolBuf)
+			var hdr []byte
+			if s.server.mask.block != nil {
+				hdr = rc.next17()
+			}
+			packet, err := sealAndWrapInto(*pb, keys, s.server.mask, p.path, p.frame, hdr)
+			if p.pf != nil {
+				p.pf.release()
 			}
 			if err == nil {
 				_, _ = s.server.conn.WriteTo(packet, p.addr)
@@ -1072,6 +1205,7 @@ func (s *serverSession) writeLoopBatch() {
 	var pending [serverBatchSize]serverOutgoing
 	var pktBufs [serverBatchSize]*[]byte
 	msgs := s.server.batch.newWriteMsgs()
+	rc := randChunk{pos: 4096}
 	for {
 		var first serverOutgoing
 		select {
@@ -1082,7 +1216,7 @@ func (s *serverSession) writeLoopBatch() {
 		count := 1
 		pending[0] = first
 	drain:
-		for count < 16 {
+		for count < serverBatchSize {
 			select {
 			case next := <-s.out:
 				pending[count] = next
@@ -1091,7 +1225,7 @@ func (s *serverSession) writeLoopBatch() {
 				break drain
 			}
 		}
-		if len(s.out) <= cap(s.out)*3/4 {
+		if int(s.outLen.Add(-int32(count))) <= cap(s.out)*3/4 && s.waiterCount.Load() > 0 {
 			s.mu.Lock()
 			if s.waiters > 0 {
 				s.notify()
@@ -1104,7 +1238,11 @@ func (s *serverSession) writeLoopBatch() {
 			p := pending[i]
 			if keys != nil {
 				pb := serverPacketPool.Get().(*[]byte)
-				packet, err := sealAndWrapInto(*pb, keys, s.server.mask, p.path, p.frame)
+				var hdr []byte
+				if s.server.mask.block != nil {
+					hdr = rc.next17()
+				}
+				packet, err := sealAndWrapInto(*pb, keys, s.server.mask, p.path, p.frame, hdr)
 				if err == nil {
 					msgs[nMsgs].Buffers[0] = packet
 					msgs[nMsgs].Addr = p.addr
@@ -1114,8 +1252,8 @@ func (s *serverSession) writeLoopBatch() {
 					serverPacketPool.Put(pb)
 				}
 			}
-			if p.poolBuf != nil {
-				serverFramePool.Put(p.poolBuf)
+			if p.pf != nil {
+				p.pf.release()
 			}
 			pending[i] = serverOutgoing{}
 		}
@@ -1186,6 +1324,20 @@ func (s *serverSession) shutdown(err error) {
 		s.server.numSess.Add(-1)
 	}
 	s.closeWG.Wait()
+	// Drain any remaining queued outgoing frames and release sender buffers.
+	for {
+		select {
+		case p := <-s.out:
+			if p.pf != nil {
+				p.pf.release()
+			}
+		default:
+			s.mu.Lock()
+			s.sender.releaseAll()
+			s.mu.Unlock()
+			return
+		}
+	}
 }
 
 func (s *serverSession) creditLocked(n uint64) {
@@ -1312,7 +1464,12 @@ func (s *serverSession) lateDataLocked(f streamFrame) {
 	}
 }
 
-func (s *serverSession) waitLocked(timeout <-chan struct{}) error {
+func (s *serverSession) waitOutLocked(timeout <-chan struct{}) error {
+	s.waiterCount.Add(1)
+	if int(s.outLen.Load()) < cap(s.out)*3/4 {
+		s.waiterCount.Add(-1)
+		return nil
+	}
 	wake := s.wake
 	done := s.done
 	s.waiters++
@@ -1327,6 +1484,30 @@ func (s *serverSession) waitLocked(timeout <-chan struct{}) error {
 	}
 	s.mu.Lock()
 	s.waiters--
+	s.waiterCount.Add(-1)
+	if s.err != nil {
+		return s.err
+	}
+	return err
+}
+
+func (s *serverSession) waitLocked(timeout <-chan struct{}) error {
+	wake := s.wake
+	done := s.done
+	s.waiters++
+	s.waiterCount.Add(1)
+	s.mu.Unlock()
+	var err error
+	select {
+	case <-wake:
+	case <-done:
+		err = net.ErrClosed
+	case <-timeout:
+		err = os.ErrDeadlineExceeded
+	}
+	s.mu.Lock()
+	s.waiters--
+	s.waiterCount.Add(-1)
 	if s.err != nil {
 		return s.err
 	}
@@ -1357,6 +1538,7 @@ func (s *serverSession) waitPaceLocked(d time.Duration, timeout <-chan struct{})
 	wake := s.wake
 	done := s.done
 	s.waiters++
+	s.waiterCount.Add(1)
 	s.mu.Unlock()
 	var err error
 	select {
@@ -1369,6 +1551,7 @@ func (s *serverSession) waitPaceLocked(d time.Duration, timeout <-chan struct{})
 	}
 	s.mu.Lock()
 	s.waiters--
+	s.waiterCount.Add(-1)
 	if reused {
 		s.paceBusy = false
 	} else {
@@ -1488,7 +1671,13 @@ func (st *serverStream) Write(b []byte) (int, error) {
 			return written, os.ErrDeadlineExceeded
 		default:
 		}
-		if st.sent >= st.limit || s.sent >= s.connMax || s.sender.full() || len(s.out) >= cap(s.out)*3/4 {
+		if len(s.out) >= cap(s.out)*3/4 {
+			if err := s.waitOutLocked(timeout); err != nil {
+				return written, err
+			}
+			continue
+		}
+		if st.sent >= st.limit || s.sent >= s.connMax || s.sender.full() {
 			if err := s.waitLocked(timeout); err != nil {
 				return written, err
 			}
@@ -1503,7 +1692,11 @@ func (st *serverStream) Write(b []byte) (int, error) {
 			}
 			continue
 		}
-		n := min(len(b), s.server.budget-64)
+		reserve := 64
+		if st.sent < 1<<28 && s.sender.next < 1<<28 {
+			reserve = 32
+		}
+		n := min(len(b), s.server.budget-reserve)
 		if left := st.limit - st.sent; uint64(n) > left {
 			n = int(left)
 		}
@@ -1512,6 +1705,12 @@ func (st *serverStream) Write(b []byte) (int, error) {
 		}
 		if err := s.sendFrameLocked(streamFrame{kind: frameData, id: st.id, offset: st.sent, data: b[:n]}); err != nil {
 			if errors.Is(err, errSendWindow) {
+				if len(s.out) >= cap(s.out)*3/4 {
+					if werr := s.waitOutLocked(timeout); werr != nil {
+						return written, werr
+					}
+					continue
+				}
 				if werr := s.waitLocked(timeout); werr != nil {
 					return written, werr
 				}
