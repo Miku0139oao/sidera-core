@@ -95,6 +95,21 @@ func TestGroupsForwardNetworkStrategy(t *testing.T) {
 	}
 }
 
+func TestURLTestSelectKeepsZeroDelayMember(t *testing.T) {
+	history := urltest.NewHistoryStorage()
+	fast := newStubGroupOutbound("fast", nil, nil)
+	slow := newStubGroupOutbound("slow", nil, nil)
+	history.StoreURLTestHistory("fast", &adapter.URLTestHistory{Time: time.Now(), Delay: 0})
+	history.StoreURLTestHistory("slow", &adapter.URLTestHistory{Time: time.Now(), Delay: 200})
+	for _, selected := range []adapter.Outbound{nil, fast, slow} {
+		urlTest := newURLTestForHistoryTest(history, []adapter.Outbound{fast, slow}, selected)
+		urlTest.group.tolerance = 50
+		member, loaded := urlTest.group.Select(N.NetworkTCP)
+		require.True(t, loaded)
+		require.Equal(t, "fast", member.Tag())
+	}
+}
+
 // unreachableDestinationOutbound reaches everything but example.com.
 type unreachableDestinationOutbound struct {
 	outbound.Adapter
