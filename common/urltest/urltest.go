@@ -142,6 +142,7 @@ func urlTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err e
 		return
 	}
 	resp.Body.Close()
-	t = uint16(time.Since(start) / time.Millisecond)
+	// Zero means that there is no result to users of the delay.
+	t = uint16(max(time.Since(start)/time.Millisecond, 1))
 	return
 }
