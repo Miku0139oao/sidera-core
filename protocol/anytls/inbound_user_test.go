@@ -128,6 +128,7 @@ func TestNewConnectionExPropagatesDetourUser(t *testing.T) {
 		router:   router,
 		logger:   logger.NOP(),
 		listener: listener.New(listener.Options{Listen: option.ListenOptions{Detour: "detour-tag"}}),
+		users:    []adapter.ManagedUser{{Name: "alice"}},
 	}
 	source := M.ParseSocksaddr("127.0.0.1:12345")
 	destination := M.ParseSocksaddr("example.com:443")

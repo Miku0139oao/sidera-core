@@ -350,8 +350,7 @@ func TestStreamUserPacketConnectionUsesSnapshot(t *testing.T) {
 	inboundInterface, err := NewInbound(context.Background(), router, logger.NOP(), "test", option.HTTPMixedInboundOptions{})
 	require.NoError(t, err)
 	inbound := inboundInterface.(*Inbound)
-	state, err := newUserState([]adapter.ManagedUser{{Name: "alice", Password: "secret"}})
-	require.NoError(t, err)
+	state := newUserState([]adapter.ManagedUser{{Name: "alice", Password: "secret"}})
 	inbound.userState.Store(state)
 	snapshot := state.authenticator
 	require.NoError(t, inbound.UpdateManagedUsers(nil))

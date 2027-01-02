@@ -91,10 +91,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		for index, user := range options.Users {
 			users[index] = adapter.ManagedUser{Name: user.Name, Password: user.Password}
 		}
-		managedUsers, serviceUsers, err = buildUsers(users)
-		if err != nil {
-			return nil, err
-		}
+		managedUsers, serviceUsers = buildUsers(users)
 	}
 	serviceConfig := shadowtls.ServiceConfig{
 		Version:  options.Version,
@@ -157,10 +154,11 @@ func (h *Inbound) UpdateManagedUsers(users []adapter.ManagedUser) error {
 	if h.version != 3 {
 		return E.New("managed users are only supported by ShadowTLS version 3")
 	}
-	usersCopy, serviceUsers, err := buildUsers(users)
+	err := adapter.ValidateManagedPasswordUsers(users)
 	if err != nil {
 		return err
 	}
+	usersCopy, serviceUsers := buildUsers(users)
 
 	h.updateAccess.Lock()
 	defer h.updateAccess.Unlock()
@@ -175,25 +173,14 @@ func (h *Inbound) UpdateManagedUsers(users []adapter.ManagedUser) error {
 	return nil
 }
 
-func buildUsers(users []adapter.ManagedUser) ([]adapter.ManagedUser, []shadowtls.User, error) {
-	names := make(map[string]struct{}, len(users))
+func buildUsers(users []adapter.ManagedUser) ([]adapter.ManagedUser, []shadowtls.User) {
 	usersCopy := make([]adapter.ManagedUser, len(users))
 	serviceUsers := make([]shadowtls.User, len(users))
 	for index, user := range users {
-		if user.Name == "" {
-			return nil, nil, E.New("missing name for user[", index, "]")
-		}
-		if user.Password == "" {
-			return nil, nil, E.New("missing password for user[", index, "]")
-		}
-		if _, exists := names[user.Name]; exists {
-			return nil, nil, E.New("duplicate name for user[", index, "]: ", user.Name)
-		}
-		names[user.Name] = struct{}{}
 		usersCopy[index] = adapter.ManagedUser{Name: user.Name, Password: user.Password}
 		serviceUsers[index] = shadowtls.User{Name: user.Name, Password: user.Password}
 	}
-	return usersCopy, serviceUsers, nil
+	return usersCopy, serviceUsers
 }
 
 func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {

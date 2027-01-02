@@ -10,8 +10,6 @@ import (
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
-
-	"github.com/go-chi/chi/v5"
 )
 
 type adminUserGroupView struct {
@@ -373,16 +371,8 @@ func (a *adminAPI) mutateUserGroup(writer http.ResponseWriter, oldName string, i
 			a.store.ExternalSubscriptions[name] = subscription
 			delete(a.store.ExternalSubscriptions, oldName)
 		}
-	}
-	a.storeAccess.Unlock()
-
-	if err := a.commitInboundBatch(tags, previous); err != nil {
-		restoreErr := a.restoreUserGroupState(tags, previousAccounts, previousSubscriptions, previousExternalSubscriptions)
-		writeAdminError(writer, http.StatusInternalServerError, errors.Join(err, restoreErr).Error())
-		return
-	}
-	if !creating && oldName != name {
-		a.storeAccess.Lock()
+		// Connections may still be opened under the old name until the new users
+		// have been applied.
 		if a.userAliases == nil {
 			a.userAliases = make(map[string]adminManagedUserIdentity)
 		}
@@ -391,7 +381,13 @@ func (a *adminAPI) mutateUserGroup(writer http.ResponseWriter, oldName string, i
 			a.userAliases[aliasKey] = adminManagedUserIdentity{ID: user.ID, Generation: user.TrafficGeneration}
 			delete(a.userAliasUnused, aliasKey)
 		}
-		a.storeAccess.Unlock()
+	}
+	a.storeAccess.Unlock()
+
+	if err := a.commitInboundBatch(tags, previous); err != nil {
+		restoreErr := a.restoreUserGroupState(tags, previousAccounts, previousSubscriptions, previousExternalSubscriptions)
+		writeAdminError(writer, http.StatusInternalServerError, errors.Join(err, restoreErr).Error())
+		return
 	}
 	active := a.activeUsage()
 	a.storeAccess.RLock()
@@ -640,5 +636,5 @@ func requestedUserGroupName(request *http.Request) string {
 	if name := request.URL.Query().Get("name"); name != "" {
 		return name
 	}
-	return chi.URLParam(request, "name")
+	return requestURLParam(request, "name")
 }

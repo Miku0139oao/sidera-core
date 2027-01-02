@@ -9,6 +9,7 @@ import (
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/adapter/inbound"
+	"github.com/Miku0139oao/sidera-core/common/handshakelock"
 	"github.com/Miku0139oao/sidera-core/common/listener"
 	"github.com/Miku0139oao/sidera-core/common/mux"
 	"github.com/Miku0139oao/sidera-core/common/uot"
@@ -40,30 +41,14 @@ type multiInboundUser struct {
 	displayName string
 }
 
-type multiInboundUserContextKey struct{}
-
-type multiInboundUserContext struct {
-	userNameMap map[string]multiInboundUser
-	readGuard   *multiInboundServiceReadGuard
-}
-
-type multiInboundServiceReadGuard struct {
-	once    sync.Once
-	release func()
-}
-
-func (g *multiInboundServiceReadGuard) Release() {
-	if g != nil {
-		g.once.Do(g.release)
-	}
-}
-
 type MultiInbound struct {
 	inbound.Adapter
-	ctx           context.Context
-	router        adapter.ConnectionRouterEx
-	logger        logger.ContextLogger
-	listener      *listener.Listener
+	ctx      context.Context
+	router   adapter.ConnectionRouterEx
+	logger   logger.ContextLogger
+	listener *listener.Listener
+	// serviceAccess guards the user tables of the service. The service itself is
+	// kept across updates, as it owns the replay filter and the UDP sessions.
 	serviceAccess sync.RWMutex
 	service       shadowsocks.MultiService[string]
 	userAccess    sync.RWMutex
@@ -223,17 +208,9 @@ func (h *MultiInbound) UpdateManagedUsers(users []adapter.ManagedUser) error {
 
 //nolint:staticcheck
 func (h *MultiInbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	h.serviceAccess.RLock()
-	h.userAccess.RLock()
-	userNameMap := h.userNameMap
-	h.userAccess.RUnlock()
-	readGuard := &multiInboundServiceReadGuard{release: h.serviceAccess.RUnlock}
-	ctx = context.WithValue(ctx, multiInboundUserContextKey{}, &multiInboundUserContext{
-		userNameMap: userNameMap,
-		readGuard:   readGuard,
-	})
-	err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, adapter.UpstreamMetadata(metadata))
-	readGuard.Release()
+	handshakeConn := handshakelock.New(conn, &h.serviceAccess)
+	defer handshakeConn.Release()
+	err := h.service.NewConnection(handshakelock.ContextWithConn(adapter.WithContext(ctx, &metadata), handshakeConn), handshakeConn, adapter.UpstreamMetadata(metadata))
 	N.CloseOnHandshakeFailure(conn, onClose, err)
 	if err != nil {
 		if E.IsClosedOrCanceled(err) {
@@ -247,11 +224,7 @@ func (h *MultiInbound) NewConnection(ctx context.Context, conn net.Conn, metadat
 //nolint:staticcheck
 func (h *MultiInbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
 	h.serviceAccess.RLock()
-	h.userAccess.RLock()
-	userNameMap := h.userNameMap
-	h.userAccess.RUnlock()
-	ctx := context.WithValue(h.ctx, multiInboundUserContextKey{}, &multiInboundUserContext{userNameMap: userNameMap})
-	err := h.service.NewPacket(ctx, &stubPacketConn{h.listener.PacketWriter()}, buffer, M.Metadata{Source: source})
+	err := h.service.NewPacket(h.ctx, &stubPacketConn{h.listener.PacketWriter()}, buffer, M.Metadata{Source: source})
 	h.serviceAccess.RUnlock()
 	if err != nil {
 		h.logger.Error(E.Cause(err, "process packet from ", source))
@@ -304,17 +277,10 @@ func (h *MultiInbound) newPacketConnection(ctx context.Context, conn N.PacketCon
 }
 
 func (h *MultiInbound) userFromContext(ctx context.Context) (multiInboundUser, bool) {
-	userContext, _ := ctx.Value(multiInboundUserContextKey{}).(*multiInboundUserContext)
-	if userContext != nil {
-		defer userContext.readGuard.Release()
-	}
+	handshakelock.ReleaseFromContext(ctx)
 	credential, loaded := auth.UserFromContext[string](ctx)
 	if !loaded {
 		return multiInboundUser{}, false
-	}
-	if userContext != nil {
-		user, loaded := userContext.userNameMap[credential]
-		return user, loaded
 	}
 	h.userAccess.RLock()
 	user, loaded := h.userNameMap[credential]

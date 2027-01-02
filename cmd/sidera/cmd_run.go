@@ -509,6 +509,9 @@ func startDesiredOrRuntimeFallback(ctx context.Context, options option.Options, 
 	if verifyErr != nil {
 		return nil, nil, option.Options{}, errors.Join(E.Cause(desiredErr, "start desired configuration"), restoreErr, E.Cause(verifyErr, "verify restored activation files"))
 	}
+	if runtimePath == "" {
+		return nil, nil, option.Options{}, errors.Join(desiredErr, restoreErr)
+	}
 	instance, cancel, fallback, loadedPath, priorErr, fallbackErr := startRuntimeFallback(ctx, runtimePath)
 	if fallbackErr != nil {
 		return nil, nil, option.Options{}, errors.Join(E.Cause(desiredErr, "start desired configuration"), restoreErr, fallbackErr)

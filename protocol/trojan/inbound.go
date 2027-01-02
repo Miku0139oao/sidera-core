@@ -4,11 +4,11 @@ import (
 	"context"
 	"net"
 	"os"
-	"sync"
-	"time"
+	"sync/atomic"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/adapter/inbound"
+	"github.com/Miku0139oao/sidera-core/common/handshakelock"
 	"github.com/Miku0139oao/sidera-core/common/listener"
 	"github.com/Miku0139oao/sidera-core/common/mux"
 	"github.com/Miku0139oao/sidera-core/common/tls"
@@ -20,6 +20,7 @@ import (
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
 	E "github.com/sagernet/sing/common/exceptions"
+	F "github.com/sagernet/sing/common/format"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -38,16 +39,34 @@ type Inbound struct {
 	router                   adapter.ConnectionRouterEx
 	logger                   log.ContextLogger
 	listener                 *listener.Listener
-	service                  *trojan.Service[string]
 	tlsConfig                tls.ServerConfig
 	fallbackAddr             M.Socksaddr
 	fallbackAddrTLSNextProto map[string]M.Socksaddr
+	fallbackHandler          N.TCPConnectionHandlerEx
 	transport                adapter.V2RayServerTransport
+	state                    atomic.Pointer[inboundState]
+}
 
-	serviceAccess sync.RWMutex
-	usersAccess   sync.RWMutex
-	users         map[string]option.TrojanUser
-	managedUsers  []adapter.ManagedUser
+// inboundState is immutable. Updating users replaces it as a whole, so neither
+// handshakes nor long-lived multiplexed connections can block an update.
+type inboundState struct {
+	service      *trojan.Service[string]
+	users        map[string]inboundUser
+	managedUsers []adapter.ManagedUser
+}
+
+type inboundUser struct {
+	name        string
+	displayName string
+}
+
+// newInboundUser never falls back to the credential as the display name, as it
+// would leak into the logs.
+func newInboundUser(name string, index int) inboundUser {
+	if name == "" {
+		return inboundUser{displayName: F.ToString(index)}
+	}
+	return inboundUser{name: name, displayName: name}
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TrojanInboundOptions) (adapter.Inbound, error) {
@@ -69,7 +88,6 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		}
 		inbound.tlsConfig = tlsConfig
 	}
-	var fallbackHandler N.TCPConnectionHandlerEx
 	if options.Fallback != nil && options.Fallback.Server != "" || len(options.FallbackForALPN) > 0 {
 		if options.Fallback != nil && options.Fallback.Server != "" {
 			inbound.fallbackAddr = options.Fallback.Build()
@@ -91,10 +109,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			}
 			inbound.fallbackAddrTLSNextProto = fallbackAddrNextProto
 		}
-		fallbackHandler = adapter.NewUpstreamContextHandler(inbound.fallbackConnection, nil)
+		inbound.fallbackHandler = adapter.NewUpstreamContextHandler(inbound.fallbackConnection, nil)
 	}
-	service := trojan.NewService[string](adapter.NewUpstreamContextHandler(inbound.newConnection, inbound.newPacketConnection), fallbackHandler, logger)
-	inbound.service = service
 	managedUsers := make([]adapter.ManagedUser, len(options.Users))
 	for index, user := range options.Users {
 		managedUsers[index] = adapter.ManagedUser{Name: user.Name, Password: user.Password}
@@ -128,45 +144,46 @@ func (h *Inbound) ManagedUserSchema() adapter.ManagedUserSchema {
 }
 
 func (h *Inbound) ManagedUsers() []adapter.ManagedUser {
-	h.usersAccess.RLock()
-	defer h.usersAccess.RUnlock()
-	return append([]adapter.ManagedUser(nil), h.managedUsers...)
+	return append([]adapter.ManagedUser(nil), h.state.Load().managedUsers...)
 }
 
 func (h *Inbound) UpdateManagedUsers(users []adapter.ManagedUser) error {
 	userList := make([]string, len(users))
 	passwordList := make([]string, len(users))
-	userMap := make(map[string]option.TrojanUser, len(users))
+	userMap := make(map[string]inboundUser, len(users))
 	managedUsers := make([]adapter.ManagedUser, len(users))
 	for index, user := range users {
 		if user.Password == "" {
 			return E.New("missing password for user ", index)
 		}
-		protocolUser := option.TrojanUser{Name: user.Name, Password: user.Password}
 		userList[index] = user.Password
 		passwordList[index] = user.Password
-		userMap[user.Password] = protocolUser
+		userMap[user.Password] = newInboundUser(user.Name, index)
 		managedUsers[index] = adapter.ManagedUser{Name: user.Name, Password: user.Password}
 	}
 
-	h.serviceAccess.Lock()
-	err := h.service.UpdateUsers(userList, passwordList)
-	h.serviceAccess.Unlock()
+	service := trojan.NewService[string](adapter.NewUpstreamContextHandler(h.newConnection, h.newPacketConnection), h.fallbackHandler, h.logger)
+	err := service.UpdateUsers(userList, passwordList)
 	if err != nil {
 		return err
 	}
-	h.usersAccess.Lock()
-	h.users = userMap
-	h.managedUsers = managedUsers
-	h.usersAccess.Unlock()
+	h.state.Store(&inboundState{
+		service:      service,
+		users:        userMap,
+		managedUsers: managedUsers,
+	})
 	return nil
 }
 
-func (h *Inbound) userName(userID string) string {
-	h.usersAccess.RLock()
-	user := h.users[userID]
-	h.usersAccess.RUnlock()
-	return user.Name
+// userFromContext looks the user up in the current state, so that connections
+// multiplexed by a user that has been removed are rejected.
+func (h *Inbound) userFromContext(ctx context.Context) (inboundUser, bool) {
+	userID, loaded := auth.UserFromContext[string](ctx)
+	if !loaded {
+		return inboundUser{}, false
+	}
+	user, loaded := h.state.Load().users[userID]
+	return user, loaded
 }
 
 func (h *Inbound) Start(stage adapter.StartStage) error {
@@ -227,72 +244,53 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		}
 		conn = tlsConn
 	}
-	if err := conn.SetReadDeadline(time.Now().Add(C.TCPTimeout)); err != nil && !E.IsClosed(err) {
+	ctx, err := handshakelock.ContextWithReadDeadline(ctx, conn, C.TCPTimeout)
+	if err != nil && !E.IsClosed(err) {
 		h.logger.DebugContext(ctx, "set handshake read deadline: ", err)
 	}
-	guard := &trojanReadGuard{release: h.serviceAccess.RUnlock}
-	ctx = context.WithValue(ctx, trojanReadGuardKey{}, guard)
-	h.serviceAccess.RLock()
-	err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
-	guard.Release()
+	err = h.state.Load().service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
 	}
 }
 
-type trojanReadGuardKey struct{}
-
-type trojanReadGuard struct {
-	once    sync.Once
-	release func()
-}
-
-func (g *trojanReadGuard) Release() {
-	g.once.Do(g.release)
-}
-
 func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	if guard, ok := ctx.Value(trojanReadGuardKey{}).(*trojanReadGuard); ok {
-		guard.Release()
-	}
-	_ = conn.SetReadDeadline(time.Time{})
+	handshakelock.ClearReadDeadline(ctx)
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	userID, loaded := auth.UserFromContext[string](ctx)
+	user, loaded := h.userFromContext(ctx)
 	if !loaded {
+		h.logger.ErrorContext(ctx, "process connection from ", metadata.Source, ": user no longer exists")
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
-	user := h.userName(userID)
-	if user == "" {
-		user = userID
-	} else {
-		metadata.User = user
+	if user.name != "" {
+		metadata.User = user.name
 	}
-	h.logger.InfoContext(ctx, "[", user, "] inbound connection to ", metadata.Destination)
+	h.logger.InfoContext(ctx, "[", user.displayName, "] inbound connection to ", metadata.Destination)
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
 func (h *Inbound) newPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	handshakelock.ClearReadDeadline(ctx)
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	userID, loaded := auth.UserFromContext[string](ctx)
+	user, loaded := h.userFromContext(ctx)
 	if !loaded {
+		h.logger.ErrorContext(ctx, "process connection from ", metadata.Source, ": user no longer exists")
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
-	user := h.userName(userID)
-	if user == "" {
-		user = userID
-	} else {
-		metadata.User = user
+	if user.name != "" {
+		metadata.User = user.name
 	}
-	h.logger.InfoContext(ctx, "[", user, "] inbound packet connection to ", metadata.Destination)
+	h.logger.InfoContext(ctx, "[", user.displayName, "] inbound packet connection to ", metadata.Destination)
 	h.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
 
 func (h *Inbound) fallbackConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	handshakelock.ClearReadDeadline(ctx)
 	var fallbackAddr M.Socksaddr
 	if len(h.fallbackAddrTLSNextProto) > 0 {
 		if tlsConn, loaded := common.Cast[tls.Conn](conn); loaded {

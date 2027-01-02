@@ -234,6 +234,33 @@ func TestDecodeXrayRoutingCompatibility(t *testing.T) {
 		}`), "negated IP rules")
 	})
 
+	t.Run("domain and IP must both match", func(t *testing.T) {
+		options := decodeXrayTestConfig(t, xrayRoutingDocument(`{
+			"domain": ["domain:example.com"],
+			"ip": ["10.0.0.0/8"],
+			"port": 443,
+			"outboundTag": "direct"
+		}`))
+		rule := options.Route.Rules[0]
+		require.Equal(t, "logical", rule.Type)
+		require.Equal(t, "and", rule.LogicalOptions.Mode)
+		require.Equal(t, "direct", rule.LogicalOptions.RouteOptions.Outbound)
+		require.Len(t, rule.LogicalOptions.Rules, 2)
+		require.Equal(t, []string{"example.com"}, []string(rule.LogicalOptions.Rules[0].DefaultOptions.DomainSuffix))
+		require.Equal(t, []uint16{443}, []uint16(rule.LogicalOptions.Rules[0].DefaultOptions.Port))
+		require.Empty(t, rule.LogicalOptions.Rules[0].DefaultOptions.IPCIDR)
+		require.Equal(t, []string{"10.0.0.0/8"}, []string(rule.LogicalOptions.Rules[1].DefaultOptions.IPCIDR))
+	})
+
+	t.Run("external geodata files are rejected", func(t *testing.T) {
+		for _, prefix := range []string{"ext:", "ext-domain:", "ext-site:"} {
+			requireXrayTestError(t, xrayRoutingDocument(`{"domain": ["`+prefix+`custom.dat:tag"], "outboundTag": "direct"}`), "geodata domain rule")
+		}
+		for _, prefix := range []string{"ext:", "ext-ip:"} {
+			requireXrayTestError(t, xrayRoutingDocument(`{"ip": ["`+prefix+`custom.dat:tag"], "outboundTag": "direct"}`), "geodata IP rule")
+		}
+	})
+
 	t.Run("array network elements are not comma split", func(t *testing.T) {
 		requireXrayTestError(t, xrayRoutingDocument(`{
 			"network": ["tcp,udp"],
@@ -272,6 +299,48 @@ func TestDecodeXrayWireGuardOutboundAsEndpoint(t *testing.T) {
 	require.Equal(t, "engage.cloudflareclient.com", wireGuard.Peers[0].Address)
 	require.EqualValues(t, 2408, wireGuard.Peers[0].Port)
 	require.Equal(t, []uint8{1, 2, 3}, wireGuard.Peers[0].Reserved)
+}
+
+func TestDecodeXrayFirstWireGuardOutboundIsDefault(t *testing.T) {
+	document := func(addresses string, strategy string) string {
+		return `{
+			"outbounds": [{
+				"protocol": "wireguard",
+				"tag": "warp",
+				"settings": {
+					"secretKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+					"address": [` + addresses + `],
+					"peers": [{
+						"publicKey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+						"allowedIPs": ["0.0.0.0/0"],
+						"endpoint": "192.0.2.1:2408"
+					}],
+					"noKernelTun": true,
+					"domainStrategy": "` + strategy + `"
+				}
+			}, {"protocol": "freedom", "tag": "direct"}]
+		}`
+	}
+	options := decodeXrayTestConfig(t, document(`"172.16.0.2/32"`, "ForceIPv4"))
+	require.Equal(t, "warp", options.Route.Final)
+	requireXrayTestError(t, document(`"172.16.0.2/32", "fd00::2/128"`, "ForceIPv4"), "ForceIPv4")
+	requireXrayTestError(t, document(`"172.16.0.2/32"`, "ForceIPv6"), "ForceIPv6")
+}
+
+func TestDecodeXrayAcceptsComments(t *testing.T) {
+	options := decodeXrayTestConfig(t, `{
+		// Comments are common in Xray configurations.
+		"routing": {
+			"rules": [{
+				/* nested */ "domain": ["full:a.example"],
+				"outboundTag": "direct" // trailing
+			}]
+		},
+		"outbounds": [{"protocol": "freedom", "tag": "direct", "settings": {
+			# hash
+		}}]
+	}`)
+	require.Len(t, options.Route.Rules, 1)
 }
 
 func TestDecodeXrayWireGuardRequiresUserspaceMode(t *testing.T) {

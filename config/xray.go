@@ -431,8 +431,17 @@ func translateXray(ctx context.Context, content []byte) (option.Options, error) 
 	if convertedRoute != nil {
 		routeRules = append(routeRules, convertedRoute...)
 	}
+	route := make(map[string]any)
 	if len(routeRules) > 0 {
-		canonical["route"] = map[string]any{"rules": routeRules}
+		route["rules"] = routeRules
+	}
+	if len(source.Outbounds) > 0 && strings.EqualFold(source.Outbounds[0].Protocol, "wireguard") {
+		// Xray uses the first outbound by default. As an endpoint it would be
+		// skipped in favor of the next outbound.
+		route["final"] = source.Outbounds[0].Tag
+	}
+	if len(route) > 0 {
+		canonical["route"] = route
 	}
 	canonicalContent, err := json.MarshalContext(ctx, canonical)
 	if err != nil {
@@ -862,7 +871,15 @@ func translateXrayWireGuardEndpoint(ctx context.Context, source xrayOutbound) (m
 		return nil, E.New("incomplete Xray WireGuard settings")
 	}
 	switch strings.ToLower(settings.DomainStrategy) {
-	case "", "forceip", "forceipv4", "forceipv6":
+	case "", "forceip":
+	case "forceipv4":
+		if !xrayAddressesAre(settings.Address, netip.Addr.Is4) {
+			return nil, E.New("Xray WireGuard domainStrategy ForceIPv4 requires IPv4-only interface addresses")
+		}
+	case "forceipv6":
+		if !xrayAddressesAre(settings.Address, netip.Addr.Is6) {
+			return nil, E.New("Xray WireGuard domainStrategy ForceIPv6 requires IPv6-only interface addresses")
+		}
 	default:
 		return nil, unsupportedXrayField("settings.domainStrategy=" + settings.DomainStrategy)
 	}
@@ -899,6 +916,19 @@ func translateXrayWireGuardEndpoint(ctx context.Context, source xrayOutbound) (m
 		result["mtu"] = settings.MTU
 	}
 	return result, nil
+}
+
+// xrayAddressesAre reports whether the interface is limited to one address family,
+// in which case destinations of the other family are unreachable anyway.
+func xrayAddressesAre(addresses []string, isFamily func(netip.Addr) bool) bool {
+	for _, address := range addresses {
+		addressText, _, _ := strings.Cut(address, "/")
+		parsed, err := netip.ParseAddr(addressText)
+		if err != nil || !isFamily(parsed) {
+			return false
+		}
+	}
+	return true
 }
 
 func peerAddress(host string) string {
@@ -1576,6 +1606,19 @@ func translateXrayRoutingRule(source xrayRoutingRule) (map[string]any, error) {
 	if len(result) == 1 {
 		return nil, E.New("this rule has no effective fields")
 	}
+	if len(domains) > 0 && len(source.IP) > 0 {
+		// Xray requires all fields to match, while the domain and IP fields of a
+		// native rule are alternatives.
+		ipRule := map[string]any{"ip_cidr": result["ip_cidr"]}
+		delete(result, "ip_cidr")
+		delete(result, "outbound")
+		return map[string]any{
+			"type":     "logical",
+			"mode":     "and",
+			"rules":    []map[string]any{result, ipRule},
+			"outbound": source.OutboundTag,
+		}, nil
+	}
 	return result, nil
 }
 
@@ -1604,7 +1647,7 @@ func appendDomainMatch(result map[string]any, domains []string) error {
 			} else {
 				regex = append(regex, "^[^.]*"+regexp.QuoteMeta(substring)+"[^.]*$")
 			}
-		case strings.HasPrefix(domain, "geosite:") || strings.HasPrefix(domain, "ext:"):
+		case hasXrayPrefix(domain, "geosite:", "ext:", "ext-domain:", "ext-site:"):
 			return E.New("geodata domain rule is not implemented: ", domain)
 		default:
 			keyword = append(keyword, strings.ToLower(domain))
@@ -1625,6 +1668,15 @@ func appendDomainMatch(result map[string]any, domains []string) error {
 	return nil
 }
 
+func hasXrayPrefix(value string, prefixes ...string) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(value, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func appendIPMatch(result map[string]any, field string, values []string) error {
 	var translated []string
 	for _, value := range values {
@@ -1638,7 +1690,7 @@ func appendIPMatch(result map[string]any, field string, values []string) error {
 			}
 			continue
 		}
-		if strings.HasPrefix(lowerValue, "geoip:") || strings.HasPrefix(lowerValue, "ext:") {
+		if hasXrayPrefix(lowerValue, "geoip:", "ext:", "ext-ip:") {
 			return E.New("geodata IP rule is not implemented: ", value)
 		}
 		translated = append(translated, value)

@@ -38,7 +38,7 @@ func (a *adminAPI) getSubscriptionProfile(writer http.ResponseWriter, request *h
 		identifier = chi.URLParam(request, "identifier")
 	}
 	a.storeAccess.RLock()
-	name, subscriptionPath, found := a.subscriptionProfileIdentityLocked(identifier)
+	name, _, found := a.subscriptionProfileIdentityLocked(identifier)
 	a.storeAccess.RUnlock()
 	if !found || a.publicBaseURL == "" {
 		http.NotFound(writer, request)
@@ -47,6 +47,12 @@ func (a *adminAPI) getSubscriptionProfile(writer http.ResponseWriter, request *h
 
 	active := a.activeUsage()
 	a.storeAccess.RLock()
+	currentName, subscriptionPath, found := a.subscriptionProfileIdentityLocked(identifier)
+	if !found || currentName != name {
+		a.storeAccess.RUnlock()
+		http.NotFound(writer, request)
+		return
+	}
 	accountUsage := a.accountUsageLocked(active)
 	links := a.subscriptionLinksWithAccountsLocked(name, time.Now().UnixMilli(), active, accountUsage)
 	upload, download, total, expire := a.subscriptionUsageWithAccountsLocked(name, active, accountUsage)

@@ -10,6 +10,7 @@ import (
 	C "github.com/Miku0139oao/sidera-core/constant"
 	"github.com/Miku0139oao/sidera-core/log"
 	"github.com/Miku0139oao/sidera-core/option"
+	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 
 	"github.com/miekg/dns"
@@ -81,6 +82,25 @@ type ManagedUserService interface {
 	ManagedUserSchema() ManagedUserSchema
 	ManagedUsers() []ManagedUser
 	UpdateManagedUsers(users []ManagedUser) error
+}
+
+// ValidateManagedPasswordUsers rejects users that management clients could not
+// address by name, or that could authenticate without a password.
+func ValidateManagedPasswordUsers(users []ManagedUser) error {
+	names := make(map[string]struct{}, len(users))
+	for index, user := range users {
+		if user.Name == "" {
+			return E.New("missing name for user[", index, "]")
+		}
+		if user.Password == "" {
+			return E.New("missing password for user[", index, "]")
+		}
+		if _, exists := names[user.Name]; exists {
+			return E.New("duplicate name for user[", index, "]: ", user.Name)
+		}
+		names[user.Name] = struct{}{}
+	}
+	return nil
 }
 
 type InboundContext struct {

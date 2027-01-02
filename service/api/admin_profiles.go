@@ -13,16 +13,17 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/common/dashboardstore"
 	C "github.com/Miku0139oao/sidera-core/constant"
 	"github.com/Miku0139oao/sidera-core/option"
+	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	SJSON "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
-
-	"github.com/go-chi/chi/v5"
 )
 
 const (
@@ -365,7 +366,7 @@ func (a *adminAPI) serverResponse(includeConfig bool) map[string]any {
 }
 
 func (a *adminAPI) getServer(writer http.ResponseWriter, request *http.Request) {
-	tag := chi.URLParam(request, "tag")
+	tag := requestURLParam(request, "tag")
 	response := a.serverResponse(true)
 	servers, _ := response["servers"].([]adminServerView)
 	for _, server := range servers {
@@ -418,7 +419,7 @@ func (a *adminAPI) createServer(writer http.ResponseWriter, request *http.Reques
 }
 
 func (a *adminAPI) updateServer(writer http.ResponseWriter, request *http.Request) {
-	tag := chi.URLParam(request, "tag")
+	tag := requestURLParam(request, "tag")
 	var input adminServerInput
 	if err := decodeAdminJSON(writer, request, &input); err != nil {
 		return
@@ -450,6 +451,13 @@ func (a *adminAPI) updateServer(writer http.ResponseWriter, request *http.Reques
 		return
 	}
 	if usersAuthoritative {
+		if current.Type == C.TypeShadowsocks {
+			err = prepareShadowsocksMethodChange(userStore, decoded.Config)
+			if err != nil {
+				writeAdminError(writer, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 		decoded.Config, err = replaceAdminServerUsers(decoded.Config, blockedAdminServerUsers(current.Type, userStore))
 		if err != nil {
 			writeAdminError(writer, http.StatusInternalServerError, err.Error())
@@ -462,10 +470,18 @@ func (a *adminAPI) updateServer(writer http.ResponseWriter, request *http.Reques
 	updated.Revision = max(current.Revision+1, time.Now().UnixMilli())
 	updated.UpdatedAt = time.Now().UnixMilli()
 	a.storeAccess.Lock()
+	var previousBlockPassword string
+	if usersAuthoritative {
+		previousBlockPassword = a.store.Inbounds[tag].BlockPassword
+		a.store.Inbounds[tag].BlockPassword = userStore.BlockPassword
+	}
 	a.store.Servers[tag] = updated
 	a.storeAccess.Unlock()
 	if err = a.saveStore(); err != nil {
 		a.storeAccess.Lock()
+		if usersAuthoritative {
+			a.store.Inbounds[tag].BlockPassword = previousBlockPassword
+		}
 		a.store.Servers[tag] = current
 		a.storeAccess.Unlock()
 		restoreErr := a.saveStorePreservingBackup()
@@ -476,7 +492,7 @@ func (a *adminAPI) updateServer(writer http.ResponseWriter, request *http.Reques
 }
 
 func (a *adminAPI) deleteServer(writer http.ResponseWriter, request *http.Request) {
-	tag := chi.URLParam(request, "tag")
+	tag := requestURLParam(request, "tag")
 	expectedRevision, err := requestedAdminRevision(request)
 	if err != nil {
 		writeAdminError(writer, http.StatusBadRequest, err.Error())
@@ -542,7 +558,7 @@ func decodeAdminServer(ctx context.Context, input adminServerInput, expectedTag 
 	}
 	header.Type = strings.ToLower(strings.TrimSpace(header.Type))
 	header.Tag = strings.TrimSpace(header.Tag)
-	if header.Tag == "" || len(header.Tag) > 128 || strings.ContainsAny(header.Tag, "\x00\r\n/\\") {
+	if header.Tag == "" || len(header.Tag) > 128 || strings.ContainsAny(header.Tag, "/\\") || strings.ContainsFunc(header.Tag, unicode.IsControl) {
 		return decodedAdminServer{}, input.Advertise, E.New("入站 tag 必須是 1 至 128 字元，且不可包含斜線或控制字元")
 	}
 	if header.ListenPort == 0 {
@@ -567,11 +583,15 @@ func decodeAdminServer(ctx context.Context, input adminServerInput, expectedTag 
 	case adminServerKindInbound:
 		var inbound option.Inbound
 		if err = SJSON.UnmarshalContext(ctx, input.Config, &inbound); err == nil {
+			inbound.Tag = header.Tag
+			inbound.Type = header.Type
 			canonical, err = SJSON.MarshalContext(ctx, &inbound)
 		}
 	case adminServerKindEndpoint:
 		var endpoint option.Endpoint
 		if err = SJSON.UnmarshalContext(ctx, input.Config, &endpoint); err == nil {
+			endpoint.Tag = header.Tag
+			endpoint.Type = header.Type
 			canonical, err = SJSON.MarshalContext(ctx, &endpoint)
 		}
 	default:
@@ -600,7 +620,7 @@ func (a *adminAPI) scrubAuthoritativeProfileUsersLocked() error {
 			continue
 		}
 		record := a.store.Inbounds[tag]
-		if record == nil || !record.Authoritative {
+		if record == nil || !record.Authoritative || record.Type != profile.Type {
 			continue
 		}
 		config, err := replaceAdminServerUsers(profile.Config, blockedAdminServerUsers(profile.Type, record))
@@ -608,6 +628,40 @@ func (a *adminAPI) scrubAuthoritativeProfileUsersLocked() error {
 			return E.Cause(err, "scrub dashboard server users for ", tag)
 		}
 		profile.Config = config
+	}
+	return nil
+}
+
+// prepareShadowsocksMethodChange makes sure that the users maintained by the
+// dashboard are usable with the method of the new configuration. Otherwise the
+// core could not be started with it.
+func prepareShadowsocksMethodChange(record *adminInboundStore, config stdjson.RawMessage) error {
+	var options struct {
+		Method string `json:"method"`
+	}
+	if err := stdjson.Unmarshal(config, &options); err != nil {
+		return E.Cause(err, "解析入站 JSON")
+	}
+	if !common.Contains(shadowaead_2022.List, options.Method) {
+		return nil
+	}
+	passwordBytes := 32
+	if options.Method == "2022-blake3-aes-128-gcm" {
+		passwordBytes = 16
+	}
+	for _, user := range record.Users {
+		decoded, err := base64.StdEncoding.DecodeString(user.Password)
+		if err != nil || len(decoded) != passwordBytes {
+			return E.New("現有用戶「", user.Name, "」的密碼不適用於 ", options.Method, "（需要 ", passwordBytes, " bytes 的標準 Base64），請改用相同金鑰長度的加密方式或建立新節點")
+		}
+	}
+	decoded, err := base64.StdEncoding.DecodeString(record.BlockPassword)
+	if err != nil || len(decoded) < passwordBytes {
+		// Longer keys are accepted by all methods, including the running one.
+		record.BlockPassword, err = randomAdminKey(32)
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
