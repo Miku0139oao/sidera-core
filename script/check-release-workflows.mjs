@@ -33,6 +33,9 @@ requireNeed(build, "upload", "release_gate");
 if (!jobBlock(build, "upload").includes("inputs.build == 'All'")) {
   fail("GitHub release upload is not restricted to a complete build inventory");
 }
+if (!jobBlock(build, "upload").includes("script/merge-checksums.mjs")) {
+  fail("a Core upload would drop the client checksums of an existing release");
+}
 for (const job of ["build_docker", "merge"]) {
   const block = jobBlock(docker, job);
   if (!block.includes("ref: ${{ github.sha }}") || !block.includes("Verify immutable source")) {

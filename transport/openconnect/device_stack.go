@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/Miku0139oao/sidera-core/common"
 	"github.com/Miku0139oao/sidera-core/common/interrupt"
 	"github.com/sagernet/gvisor/pkg/buffer"
 	"github.com/sagernet/gvisor/pkg/tcpip"
@@ -77,7 +76,7 @@ func newStackDevice(options DeviceOptions) (*stackDevice, error) {
 			Mapping:         options.UDPMapping,
 			Filtering:       options.UDPFiltering,
 			MaxSize:         options.UDPNATMax,
-			InterfaceFinder: common.NewExcludingInterfaceFinder(options.InterfaceFinder, options.ExcludeInterface),
+			InterfaceFinder: options.InterfaceFinder,
 		})
 		ipStack.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
 		device.udpForwarder = udpForwarder

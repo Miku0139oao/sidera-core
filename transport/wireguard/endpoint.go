@@ -317,7 +317,7 @@ func (e *Endpoint) updateNetworkPause(paused bool) {
 	}
 	if paused {
 		e.device.Down()
-	} else {
+	} else if !e.pause.IsPaused() {
 		e.device.Up()
 	}
 }
@@ -330,7 +330,7 @@ func (e *Endpoint) updateDevicePause(paused bool) {
 	}
 	if paused {
 		e.device.Down()
-	} else {
+	} else if !e.pause.IsPaused() {
 		e.device.Up()
 	}
 }

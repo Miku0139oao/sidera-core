@@ -397,6 +397,11 @@ func (s *Service) getAccessToken(ctx context.Context) (string, error) {
 		return "", context.Cause(s.refreshCtx)
 	case refreshed := <-result:
 		if refreshed.Err != nil {
+			// A waiter that registered after the in-flight refresh settled may
+			// see net.ErrClosed; report the cancellation like the other branches.
+			if cause := context.Cause(s.refreshCtx); cause != nil {
+				return "", cause
+			}
 			return "", refreshed.Err
 		}
 		return refreshed.Val.(string), nil
@@ -440,14 +445,16 @@ func (s *Service) refreshAccessToken() (any, error) {
 	if err != nil {
 		return "", err
 	}
-	if err = context.Cause(s.refreshCtx); err != nil {
-		return "", err
-	}
+	// The server has already rotated the refresh token, so the new one must be
+	// stored even when the service started closing in the meantime.
 	s.accessMutex.Lock()
 	s.credentials = newCredentials
 	s.accessMutex.Unlock()
-	if err = platformWriteCredentials(s.refreshCtx, newCredentials, s.credentialPath); err != nil {
+	if err = platformWriteCredentials(context.WithoutCancel(s.refreshCtx), newCredentials, s.credentialPath); err != nil {
 		s.logger.Warn("persist refreshed token: ", err)
+	}
+	if err = context.Cause(s.refreshCtx); err != nil {
+		return "", err
 	}
 	return newCredentials.getAccessToken(), nil
 }

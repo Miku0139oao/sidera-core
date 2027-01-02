@@ -1,6 +1,7 @@
 package ocm
 
 import (
+	"bytes"
 	"context"
 	stdTLS "crypto/tls"
 	"encoding/json"
@@ -27,10 +28,49 @@ const (
 	webSocketIdleTimeout       = 2 * time.Minute
 )
 
-func readBoundedWebSocketData(readWriter io.ReadWriter, state ws.State) ([]byte, ws.OpCode, error) {
-	controlHandler := wsutil.ControlFrameHandler(readWriter, state)
+// webSocketFrameWriter serializes whole frames. Both proxy directions write to
+// each connection: one forwards messages, the other answers control frames, and
+// a frame takes more than one write.
+type webSocketFrameWriter struct {
+	access sync.Mutex
+	writer io.Writer
+}
+
+func (w *webSocketFrameWriter) writeMessage(state ws.State, opCode ws.OpCode, data []byte) error {
+	w.access.Lock()
+	defer w.access.Unlock()
+	return wsutil.WriteMessage(w.writer, state, opCode, data)
+}
+
+func (w *webSocketFrameWriter) writeFrame(frame []byte) error {
+	w.access.Lock()
+	defer w.access.Unlock()
+	_, err := w.writer.Write(frame)
+	return err
+}
+
+// readBoundedWebSocketData returns the next message read from source. Control
+// frames are answered through writer, and reported to onControlFrame.
+func readBoundedWebSocketData(source io.Reader, writer *webSocketFrameWriter, state ws.State, onControlFrame func()) ([]byte, ws.OpCode, error) {
+	controlHandler := func(header ws.Header, payload io.Reader) error {
+		onControlFrame()
+		var reply bytes.Buffer
+		handleErr := wsutil.ControlHandler{
+			DisableSrcCiphering: true,
+			Src:                 payload,
+			Dst:                 &reply,
+			State:               state,
+		}.Handle(header)
+		if reply.Len() > 0 {
+			err := writer.writeFrame(reply.Bytes())
+			if err != nil && handleErr == nil {
+				return err
+			}
+		}
+		return handleErr
+	}
 	reader := wsutil.Reader{
-		Source:         readWriter,
+		Source:         source,
 		State:          state,
 		CheckUTF8:      true,
 		MaxFrameSize:   maxWebSocketMessageBytes,
@@ -216,18 +256,15 @@ func (s *Service) handleWebSocket(w http.ResponseWriter, r *http.Request, proxyP
 	}
 	defer s.unregisterWebSocketSession(session)
 
-	var upstreamReadWriter io.ReadWriter
+	var upstreamReader io.Reader = upstreamConn
 	if upstreamBufferedReader != nil {
-		upstreamReadWriter = struct {
-			io.Reader
-			io.Writer
-		}{upstreamBufferedReader, upstreamConn}
-	} else {
-		upstreamReadWriter = upstreamConn
+		upstreamReader = upstreamBufferedReader
 	}
 
 	_ = clientConn.SetReadDeadline(time.Now().Add(webSocketFirstFrameTimeout))
 	_ = upstreamConn.SetReadDeadline(time.Now().Add(webSocketFirstFrameTimeout))
+	clientWriter := &webSocketFrameWriter{writer: clientConn}
+	upstreamWriter := &webSocketFrameWriter{writer: upstreamConn}
 	modelChannel := make(chan string, 1)
 	var waitGroup sync.WaitGroup
 
@@ -235,12 +272,12 @@ func (s *Service) handleWebSocket(w http.ResponseWriter, r *http.Request, proxyP
 	go func() {
 		defer waitGroup.Done()
 		defer session.Close()
-		s.proxyWebSocketClientToUpstream(clientConn, upstreamConn, modelChannel)
+		s.proxyWebSocketClientToUpstream(clientConn, upstreamConn, clientWriter, upstreamWriter, modelChannel)
 	}()
 	go func() {
 		defer waitGroup.Done()
 		defer session.Close()
-		s.proxyWebSocketUpstreamToClient(upstreamReadWriter, upstreamConn, clientConn, modelChannel, username, weeklyCycleHint)
+		s.proxyWebSocketUpstreamToClient(upstreamReader, upstreamConn, clientConn, upstreamWriter, clientWriter, modelChannel, username, weeklyCycleHint)
 	}()
 	waitGroup.Wait()
 }
@@ -257,16 +294,17 @@ func extendWebSocketIdleDeadlines(clientConn net.Conn, upstreamConn net.Conn) {
 	_ = upstreamConn.SetReadDeadline(deadline)
 }
 
-func (s *Service) proxyWebSocketClientToUpstream(clientConn net.Conn, upstreamConn net.Conn, modelChannel chan<- string) {
+func (s *Service) proxyWebSocketClientToUpstream(clientConn net.Conn, upstreamConn net.Conn, clientWriter *webSocketFrameWriter, upstreamWriter *webSocketFrameWriter, modelChannel chan<- string) {
+	extendIdleDeadlines := func() { extendWebSocketIdleDeadlines(clientConn, upstreamConn) }
 	for {
-		data, opCode, err := readBoundedWebSocketData(clientConn, ws.StateServerSide)
+		data, opCode, err := readBoundedWebSocketData(clientConn, clientWriter, ws.StateServerSide, extendIdleDeadlines)
 		if err != nil {
 			if !E.IsClosedOrCanceled(err) {
 				s.logger.Debug("read client websocket: ", err)
 			}
 			return
 		}
-		extendWebSocketIdleDeadlines(clientConn, upstreamConn)
+		extendIdleDeadlines()
 
 		if opCode == ws.OpText && s.usageTracker != nil {
 			var request struct {
@@ -281,7 +319,7 @@ func (s *Service) proxyWebSocketClientToUpstream(clientConn net.Conn, upstreamCo
 			}
 		}
 
-		err = wsutil.WriteClientMessage(upstreamConn, opCode, data)
+		err = upstreamWriter.writeMessage(ws.StateClientSide, opCode, data)
 		if err != nil {
 			if !E.IsClosedOrCanceled(err) {
 				s.logger.Debug("write upstream websocket: ", err)
@@ -291,17 +329,18 @@ func (s *Service) proxyWebSocketClientToUpstream(clientConn net.Conn, upstreamCo
 	}
 }
 
-func (s *Service) proxyWebSocketUpstreamToClient(upstreamReadWriter io.ReadWriter, upstreamConn net.Conn, clientConn net.Conn, modelChannel <-chan string, username string, weeklyCycleHint *WeeklyCycleHint) {
+func (s *Service) proxyWebSocketUpstreamToClient(upstreamReader io.Reader, upstreamConn net.Conn, clientConn net.Conn, upstreamWriter *webSocketFrameWriter, clientWriter *webSocketFrameWriter, modelChannel <-chan string, username string, weeklyCycleHint *WeeklyCycleHint) {
+	extendIdleDeadlines := func() { extendWebSocketIdleDeadlines(clientConn, upstreamConn) }
 	var requestModel string
 	for {
-		data, opCode, err := readBoundedWebSocketData(upstreamReadWriter, ws.StateClientSide)
+		data, opCode, err := readBoundedWebSocketData(upstreamReader, upstreamWriter, ws.StateClientSide, extendIdleDeadlines)
 		if err != nil {
 			if !E.IsClosedOrCanceled(err) {
 				s.logger.Debug("read upstream websocket: ", err)
 			}
 			return
 		}
-		extendWebSocketIdleDeadlines(clientConn, upstreamConn)
+		extendIdleDeadlines()
 
 		if opCode == ws.OpText && s.usageTracker != nil {
 			select {
@@ -348,7 +387,7 @@ func (s *Service) proxyWebSocketUpstreamToClient(upstreamReadWriter io.ReadWrite
 			}
 		}
 
-		err = wsutil.WriteServerMessage(clientConn, opCode, data)
+		err = clientWriter.writeMessage(ws.StateServerSide, opCode, data)
 		if err != nil {
 			if !E.IsClosedOrCanceled(err) {
 				s.logger.Debug("write client websocket: ", err)

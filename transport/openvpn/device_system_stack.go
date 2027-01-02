@@ -5,6 +5,7 @@ package openvpn
 import (
 	"net/netip"
 
+	"github.com/Miku0139oao/sidera-core/common"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -20,16 +21,22 @@ type systemStackDevice struct {
 func newSystemStackDevice(options DeviceOptions) (*systemStackDevice, error) {
 	stackOptions := options
 	stackOptions.System = false
-	if options.Name != "" {
-		stackOptions.ExcludeInterface = []string{options.Name}
+	var onInterfaceOpened func(name string)
+	if options.InterfaceFinder != nil {
+		// The UDP NAT must not send tunnel traffic out of this tunnel.
+		excludingFinder := common.NewExcludingInterfaceFinder(options.InterfaceFinder)
+		stackOptions.InterfaceFinder = excludingFinder
+		onInterfaceOpened = func(name string) { excludingFinder.SetExcluded(name) }
 	}
 	stackDevice, err := newStackDevice(stackOptions)
 	if err != nil {
 		return nil, err
 	}
 	stackDevice.logRouteOptions = false
+	systemDevice := newSystemDevice(options)
+	systemDevice.onInterfaceOpened = onInterfaceOpened
 	return &systemStackDevice{
-		systemDevice: newSystemDevice(options),
+		systemDevice: systemDevice,
 		stackDevice:  stackDevice,
 	}, nil
 }

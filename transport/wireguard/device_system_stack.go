@@ -38,6 +38,12 @@ func newSystemStackDevice(options DeviceOptions) (*systemStackDevice, error) {
 	if err != nil {
 		return nil, err
 	}
+	if options.InterfaceFinder != nil {
+		// The UDP NAT must not send tunnel traffic out of this tunnel.
+		excludingFinder := common.NewExcludingInterfaceFinder(options.InterfaceFinder)
+		options.InterfaceFinder = excludingFinder
+		system.onInterfaceOpened = func(name string) { excludingFinder.SetExcluded(name) }
+	}
 	endpoint := &deviceEndpoint{
 		mtu:  options.MTU,
 		done: make(chan struct{}),
@@ -77,7 +83,7 @@ func newSystemStackDevice(options DeviceOptions) (*systemStackDevice, error) {
 			Mapping:         options.UDPMapping,
 			Filtering:       options.UDPFiltering,
 			MaxSize:         options.UDPNATMax,
-			InterfaceFinder: common.NewExcludingInterfaceFinder(options.InterfaceFinder, options.ExcludeInterface),
+			InterfaceFinder: options.InterfaceFinder,
 		})
 		ipStack.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
 		stackDevice.udpForwarder = udpForwarder

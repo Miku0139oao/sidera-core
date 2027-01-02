@@ -38,6 +38,8 @@ type systemDevice struct {
 	inet4Address  netip.Addr
 	inet6Address  netip.Addr
 	closed        bool
+
+	onInterfaceOpened func(name string)
 }
 
 func newSystemDevice(options DeviceOptions) *systemDevice {
@@ -69,6 +71,9 @@ func (d *systemDevice) startLocked() error {
 	tunInterface, err := device.OpenTun(&tunOptions, "oc", d.interfaceName)
 	if err != nil {
 		return err
+	}
+	if d.onInterfaceOpened != nil {
+		d.onInterfaceOpened(tunOptions.Name)
 	}
 	interfaceDialer, err := dialer.NewDefault(d.options.Context, option.DialerOptions{
 		AbstractDialerOptions: option.AbstractDialerOptions{

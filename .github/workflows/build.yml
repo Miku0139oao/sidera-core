@@ -366,6 +366,10 @@ jobs:
           echo "PKG_VERSION=${PKG_VERSION}" >> "${GITHUB_ENV}"
       - name: Package DEB
         if: matrix.debian != ''
+        env:
+          GPG_KEY: ${{ secrets.GPG_KEY }}
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -xeuo pipefail
           sudo gem install --no-document fpm -v 1.16.0
@@ -380,17 +384,13 @@ jobs:
             NOTICE.md=/usr/share/doc/sidera/NOTICE.md \
             UPSTREAM.md=/usr/share/doc/sidera/UPSTREAM.md \
             release/licenses/=/usr/share/licenses/sidera/third-party/
-          if [ -n "${{ secrets.GPG_KEY }}" ]; then
-            rm -rf $HOME/.gnupg
-            gpg --pinentry-mode loopback --passphrase "${{ secrets.GPG_PASSPHRASE }}" --import <<EOF
-          ${{ secrets.GPG_KEY }}
-          EOF
-            debsigs --sign=origin -k ${{ secrets.GPG_KEY_ID }} --gpgopts '--pinentry-mode loopback --passphrase "${{ secrets.GPG_PASSPHRASE }}"' dist/*.deb
-          else
-            echo "GPG signing secrets are not configured; leaving DEB packages unsigned." >&2
-          fi
+          bash .github/sign_packages.sh deb dist/*.deb
       - name: Package RPM
         if: matrix.rpm != ''
+        env:
+          GPG_KEY: ${{ secrets.GPG_KEY }}
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |-
           set -xeuo pipefail
           sudo gem install --no-document fpm -v 1.16.0
@@ -405,18 +405,7 @@ jobs:
             NOTICE.md=/usr/share/doc/sidera/NOTICE.md \
             UPSTREAM.md=/usr/share/doc/sidera/UPSTREAM.md \
             release/licenses/=/usr/share/licenses/sidera/third-party/
-          if [ -n "${{ secrets.GPG_KEY }}" ]; then
-            cat > $HOME/.rpmmacros <<EOF
-          %_gpg_name ${{ secrets.GPG_KEY_ID }}
-          %_gpg_sign_cmd_extra_args --pinentry-mode loopback --passphrase ${{ secrets.GPG_PASSPHRASE }}
-          EOF
-            gpg --pinentry-mode loopback --passphrase "${{ secrets.GPG_PASSPHRASE }}" --import <<EOF
-          ${{ secrets.GPG_KEY }}
-          EOF
-            rpmsign --addsign dist/*.rpm
-          else
-            echo "GPG signing secrets are not configured; leaving RPM packages unsigned." >&2
-          fi
+          bash .github/sign_packages.sh rpm dist/*.rpm
       - name: Package Pacman
         if: matrix.pacman != ''
         run: |-
@@ -1714,12 +1703,27 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Generate SHA256SUMS
+        env:
+          BUILD: ${{ inputs.build }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |-
           set -euo pipefail
           test -n "$(find dist -type f -print -quit)"
           cd dist
           find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
           sha256sum --check SHA256SUMS
+          cd ..
+          if [[ "$BUILD" == 'Core' ]]; then
+            # A Core upload leaves the client assets of an existing release in
+            # place, so their checksums must stay in the manifest.
+            asset_id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+              --jq ".[] | select(.tag_name == \"v${VERSION}\") | .assets[] | select(.name == \"SHA256SUMS\") | .id" | head -n 1)"
+            if [[ -n "$asset_id" ]]; then
+              gh api -H 'Accept: application/octet-stream' \
+                "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > "$RUNNER_TEMP/SHA256SUMS.previous"
+              node script/merge-checksums.mjs dist/SHA256SUMS "$RUNNER_TEMP/SHA256SUMS.previous"
+            fi
+          fi
       - name: Attest build provenance
         uses: actions/attest@f7c74d28b9d84cb8768d0b8ca14a4bac6ef463e6 # v4.2.0
         with:

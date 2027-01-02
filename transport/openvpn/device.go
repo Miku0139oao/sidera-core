@@ -46,7 +46,6 @@ type DeviceOptions struct {
 	UDPFiltering     tun.NATFiltering
 	UDPNATMax        uint32
 	InterfaceFinder  control.InterfaceFinder
-	ExcludeInterface []string
 	Name             string
 	MTU              uint32
 	Configuration    Configuration

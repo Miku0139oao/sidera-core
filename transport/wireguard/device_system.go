@@ -31,6 +31,8 @@ type systemDevice struct {
 	closeOnce    sync.Once
 	inet4Address netip.Addr
 	inet6Address netip.Addr
+
+	onInterfaceOpened func(name string)
 }
 
 func newSystemDevice(options DeviceOptions) (*systemDevice, error) {
@@ -106,6 +108,9 @@ func (w *systemDevice) Start() error {
 	tunInterface, err := transportDevice.OpenTun(&tunOptions, "wg", "")
 	if err != nil {
 		return err
+	}
+	if w.onInterfaceOpened != nil {
+		w.onInterfaceOpened(tunOptions.Name)
 	}
 	err = tunInterface.Start()
 	if err != nil {

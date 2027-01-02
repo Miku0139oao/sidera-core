@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "The tag version you want to build"
+        description: "The tag to build; run the workflow from this same tag"
 
 permissions:
   contents: read
@@ -71,7 +71,11 @@ jobs:
       - name: Verify source provenance
         run: |-
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            # The release gate only covered GITHUB_SHA.
+            echo "::error::The requested tag is not the commit this workflow runs from; select the tag under 'Use workflow from'." >&2
+            exit 1
+          fi
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
           git diff --check
       - name: Setup Go
