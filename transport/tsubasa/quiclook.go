@@ -772,7 +772,7 @@ func (q *quicLookHandshake) assembleServerHello(stream, hsRaw, tailMask []byte, 
 	copy(hello, stream)
 	src := hsRaw[len(hsRaw)-missing:]
 	mask := tailMask[helloTailLen-missing:]
-	for j := 0; j < missing; j++ {
+	for j := range missing {
 		hello[len(stream)+j] = src[j] ^ mask[j]
 	}
 	return hello
@@ -951,7 +951,7 @@ func (l *lookQuicShaper) wrapClient(pkt []byte) ([]byte, error) {
 	id := l.connID(pathByte)
 	copy(out[1:9], id[:])
 	copy(out[9:21], pkt[:12])
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		out[9+i] ^= mask[i]
 	}
 	copy(out[21:], pkt[12:])
@@ -966,7 +966,7 @@ func (l *lookQuicShaper) unwrapServer(wire []byte) ([]byte, error) {
 	var out [16]byte
 	l.hpBlock.Encrypt(out[:], wire[1+12:1+12+16])
 	pkt := make([]byte, 12+len(wire)-(1+12))
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		pkt[i] = wire[1+i] ^ out[i]
 	}
 	copy(pkt[12:], wire[1+12:])

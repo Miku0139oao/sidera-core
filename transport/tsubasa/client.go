@@ -470,7 +470,38 @@ func (c *Client) Closed() bool {
 	}
 }
 
-func (c *Client) Close() { c.shutdown(net.ErrClosed) }
+// Close tells the server that the session is over. Otherwise it would occupy
+// one of the sessions of the server until it times out.
+func (c *Client) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err == nil && len(c.paths) > 0 {
+		c.sendGone()
+	}
+	c.fail(net.ErrClosed)
+}
+
+func (c *Client) sendGone() {
+	conn := c.paths[0]
+	_ = conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+	own := []byte{0, 1, frameGone}
+	frame := []byte{0x0f}
+	frame = binary.BigEndian.AppendUint16(frame, uint16(len(own)))
+	frame = binary.BigEndian.AppendUint32(frame, c.token)
+	frame = append(frame, own...)
+	for range 2 { // It is not acknowledged.
+		packet, err := c.keys.seal(0, frame)
+		if err == nil && c.look != nil {
+			packet, err = c.look.wrapClient(packet)
+		}
+		if err == nil {
+			_, err = conn.Write(packet)
+		}
+		if err != nil {
+			return
+		}
+	}
+}
 
 func (c *Client) shutdown(err error) {
 	c.mu.Lock()
