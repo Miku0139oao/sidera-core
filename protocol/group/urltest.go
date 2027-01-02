@@ -2,7 +2,9 @@ package group
 
 import (
 	"context"
+	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 	"sync"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/adapter/outbound"
+	"github.com/Miku0139oao/sidera-core/common/dialer"
 	"github.com/Miku0139oao/sidera-core/common/interrupt"
 	"github.com/Miku0139oao/sidera-core/common/urltest"
 	C "github.com/Miku0139oao/sidera-core/constant"
@@ -33,6 +36,9 @@ func RegisterURLTest(registry *outbound.Registry) {
 var (
 	_ adapter.OutboundGroup           = (*URLTest)(nil)
 	_ adapter.InterfaceUpdateListener = (*URLTest)(nil)
+
+	_ dialer.ParallelNetworkDialer       = (*URLTest)(nil)
+	_ dialer.PacketDialerWithDestination = (*URLTest)(nil)
 )
 
 type URLTest struct {
@@ -140,54 +146,90 @@ func (s *URLTest) InterfaceUpdated() {
 }
 
 func (s *URLTest) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	s.group.Touch()
-	var selectedNetwork string
-	switch N.NetworkName(network) {
-	case N.NetworkTCP:
-		selectedNetwork = N.NetworkTCP
-	case N.NetworkUDP:
-		selectedNetwork = N.NetworkUDP
-	default:
-		return nil, E.Extend(N.ErrUnknownNetwork, network)
-	}
-	outbound := s.group.selected(selectedNetwork)
-	if outbound == nil {
-		outbound, _ = s.group.Select(network)
-	}
-	if outbound == nil {
-		return nil, E.New("missing supported outbound")
-	}
-	conn, err := outbound.DialContext(ctx, network, destination)
-	if err == nil {
-		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
-	}
-	s.logger.ErrorContext(ctx, err)
-	if !E.IsClosedOrCanceled(err) {
-		s.group.history.DeleteURLTestHistory(RealTag(outbound))
-		s.group.performUpdateCheck()
-	}
-	return nil, err
+	return s.dial(ctx, network, func(member adapter.Outbound) (net.Conn, error) {
+		return member.DialContext(ctx, network, destination)
+	})
+}
+
+func (s *URLTest) DialParallelNetwork(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.Conn, error) {
+	return s.dial(ctx, network, func(member adapter.Outbound) (net.Conn, error) {
+		return dialer.DialSerialNetwork(ctx, member, network, destination, destinationAddresses, strategy, interfaceType, fallbackInterfaceType, fallbackDelay)
+	})
 }
 
 func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	s.group.Touch()
-	outbound := s.group.selected(N.NetworkUDP)
-	if outbound == nil {
-		outbound, _ = s.group.Select(N.NetworkUDP)
+	conn, _, err := s.listen(ctx, func(member adapter.Outbound) (net.PacketConn, netip.Addr, error) {
+		packetConn, listenErr := member.ListenPacket(ctx, destination)
+		return packetConn, netip.Addr{}, listenErr
+	})
+	return conn, err
+}
+
+func (s *URLTest) ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.PacketConn, netip.Addr, error) {
+	return s.listen(ctx, func(member adapter.Outbound) (net.PacketConn, netip.Addr, error) {
+		return dialer.ListenSerialNetworkPacket(ctx, member, destination, destinationAddresses, strategy, interfaceType, fallbackInterfaceType, fallbackDelay)
+	})
+}
+
+func (s *URLTest) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+	return s.listen(ctx, func(member adapter.Outbound) (net.PacketConn, netip.Addr, error) {
+		return listenPacketWithDestination(ctx, member, destination)
+	})
+}
+
+func (s *URLTest) dial(ctx context.Context, network string, dialMember func(member adapter.Outbound) (net.Conn, error)) (net.Conn, error) {
+	member, err := s.member(network)
+	if err != nil {
+		return nil, err
 	}
-	if outbound == nil {
+	conn, err := dialMember(member)
+	if err != nil {
+		s.memberFailed(ctx, member, err)
+		return nil, err
+	}
+	return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+}
+
+func (s *URLTest) listen(ctx context.Context, listenMember func(member adapter.Outbound) (net.PacketConn, netip.Addr, error)) (net.PacketConn, netip.Addr, error) {
+	member, err := s.member(N.NetworkUDP)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	conn, destinationAddress, err := listenMember(member)
+	if err != nil {
+		s.memberFailed(ctx, member, err)
+		return nil, netip.Addr{}, err
+	}
+	return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), destinationAddress, nil
+}
+
+func (s *URLTest) member(network string) (adapter.Outbound, error) {
+	s.group.Touch()
+	networkName := N.NetworkName(network)
+	switch networkName {
+	case N.NetworkTCP, N.NetworkUDP:
+	default:
+		return nil, E.Extend(N.ErrUnknownNetwork, network)
+	}
+	member := s.group.selected(networkName)
+	if member == nil {
+		member, _ = s.group.Select(networkName)
+	}
+	if member == nil {
 		return nil, E.New("missing supported outbound")
 	}
-	conn, err := outbound.ListenPacket(ctx, destination)
-	if err == nil {
-		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
-	}
+	return member, nil
+}
+
+// memberFailed handles a failed dial through a member. The error alone does
+// not tell a dead member from an unreachable destination, so the member is
+// tested again and only the result of that test can replace it.
+func (s *URLTest) memberFailed(ctx context.Context, member adapter.Outbound, err error) {
 	s.logger.ErrorContext(ctx, err)
-	if !E.IsClosedOrCanceled(err) {
-		s.group.history.DeleteURLTestHistory(RealTag(outbound))
-		s.group.performUpdateCheck()
+	if E.IsClosedOrCanceled(err) || errors.Is(err, adapter.ErrPacketConnectionRejected) {
+		return
 	}
-	return nil, err
+	s.group.recheck(member)
 }
 
 func (s *URLTest) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -199,6 +241,10 @@ func (s *URLTest) NewPacketConnection(ctx context.Context, conn N.PacketConn, me
 	ctx = interrupt.ContextWithIsExternalConnection(ctx)
 	s.connection.NewPacketConnection(ctx, s, conn, metadata, onClose)
 }
+
+// recheckInterval is the minimum time between two tests of the same member
+// caused by failed dials.
+const recheckInterval = 5 * time.Second
 
 type URLTestGroup struct {
 	ctx                          context.Context
@@ -225,6 +271,8 @@ type URLTestGroup struct {
 	closed                       bool
 	closeDone                    chan struct{}
 	lastActive                   common.TypedValue[time.Time]
+	rechecking                   map[string]bool
+	recheckedAt                  map[string]time.Time
 }
 
 func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool) (*URLTestGroup, error) {
@@ -474,21 +522,8 @@ func (g *URLTestGroup) runURLTest(ctx context.Context, force bool) (map[string]u
 			continue
 		}
 		b.Go(realTag, func() (any, error) {
-			testCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
-			defer cancel()
-			t, err := urltest.URLTest(testCtx, g.link, p)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, nil
-				}
-				g.logger.Debug("outbound ", tag, " unavailable: ", err)
-				g.history.DeleteURLTestHistory(realTag)
-			} else {
-				g.logger.Debug("outbound ", tag, " available: ", t, "ms")
-				g.history.StoreURLTestHistory(realTag, &adapter.URLTestHistory{
-					Time:  time.Now(),
-					Delay: t,
-				})
+			t, available := g.testOutbound(ctx, tag, realTag, p)
+			if available {
 				resultAccess.Lock()
 				result[tag] = t
 				resultAccess.Unlock()
@@ -499,6 +534,60 @@ func (g *URLTestGroup) runURLTest(ctx context.Context, force bool) (map[string]u
 	b.Wait()
 	g.performUpdateCheck()
 	return result, nil
+}
+
+func (g *URLTestGroup) testOutbound(ctx context.Context, tag string, realTag string, detour adapter.Outbound) (delay uint16, available bool) {
+	testCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
+	defer cancel()
+	delay, err := urltest.URLTest(testCtx, g.link, detour)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, false
+		}
+		g.logger.Debug("outbound ", tag, " unavailable: ", err)
+		g.history.DeleteURLTestHistory(realTag)
+		return 0, false
+	}
+	g.logger.Debug("outbound ", tag, " available: ", delay, "ms")
+	g.history.StoreURLTestHistory(realTag, &adapter.URLTestHistory{
+		Time:  time.Now(),
+		Delay: delay,
+	})
+	return delay, true
+}
+
+// recheck tests a single member in the background. Repeated calls for the same
+// member are merged, so a burst of failing dials costs one test.
+func (g *URLTestGroup) recheck(member adapter.Outbound) {
+	if g.pause != nil && (g.pause.IsDevicePaused() || g.pause.IsNetworkPaused()) {
+		return
+	}
+	realTag := RealTag(member)
+	detour, loaded := g.outbound.Outbound(realTag)
+	if !loaded {
+		return
+	}
+	g.access.Lock()
+	if g.closed || g.rechecking[realTag] || time.Since(g.recheckedAt[realTag]) < recheckInterval {
+		g.access.Unlock()
+		return
+	}
+	if g.rechecking == nil {
+		g.rechecking = make(map[string]bool)
+		g.recheckedAt = make(map[string]time.Time)
+	}
+	g.rechecking[realTag] = true
+	g.workerGroup.Add(1)
+	g.access.Unlock()
+	go func() {
+		defer g.workerGroup.Done()
+		g.testOutbound(g.ctx, member.Tag(), realTag, detour)
+		g.access.Lock()
+		delete(g.rechecking, realTag)
+		g.recheckedAt[realTag] = time.Now()
+		g.access.Unlock()
+		g.performUpdateCheck()
+	}()
 }
 
 func (g *URLTestGroup) performUpdateCheck() {

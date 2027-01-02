@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
+	"github.com/sagernet/bbolt"
 	"github.com/sagernet/sing/common/logger"
 )
 
@@ -60,6 +61,9 @@ func (c *CacheFile) notifyPersistenceWorker() {
 	}
 }
 
+// loopPersistence writes everything that is pending in one transaction. Each
+// commit syncs the file, so saving entries one by one would be too slow for a
+// burst of updates, and for Close to drain the queue in time.
 func (c *CacheFile) loopPersistence() {
 	for {
 		item, loaded, done := c.nextPersistenceItem()
@@ -70,28 +74,81 @@ func (c *CacheFile) loopPersistence() {
 			<-c.persistenceWake
 			continue
 		}
-
-		var saveErr error
-		c.persistenceOperation.Lock()
-		if c.persistenceItemCurrent(item) {
-			if c.persistenceSaver != nil {
+		if c.persistenceSaver != nil {
+			var saveErr error
+			c.persistenceOperation.Lock()
+			if c.persistenceItemCurrent(item) {
 				saveErr = c.persistenceSaver(item)
-			} else {
-				switch item.kind {
-				case persistenceDNS:
-					saveErr = c.SaveDNSCache(item.key.TransportName, item.key.QuestionName, item.key.QType, item.dnsEntry.rawMessage, item.dnsEntry.expireAt)
-				case persistenceRDRC:
-					saveErr = c.saveRDRCAt(item.key.TransportName, item.key.QuestionName, item.key.QType, item.rdrcEntry.expiresAt)
-				case persistenceFakeIP:
-					saveErr = c.FakeIPStore(item.address, item.fakeEntry.domain)
-				case persistenceFakeIPMetadata:
-					saveErr = c.FakeIPSaveMetadata(item.metadata.metadata)
-				}
+			}
+			c.persistenceOperation.Unlock()
+			c.finishPersistenceItem(item, saveErr)
+			continue
+		}
+		items := []persistenceItem{item}
+		for {
+			item, loaded, _ = c.nextPersistenceItem()
+			if !loaded {
+				break
+			}
+			items = append(items, item)
+		}
+		saveErrors := c.savePersistenceItems(items)
+		for index, savedItem := range items {
+			c.finishPersistenceItem(savedItem, saveErrors[index])
+		}
+	}
+}
+
+func (c *CacheFile) savePersistenceItems(items []persistenceItem) []error {
+	c.persistenceOperation.Lock()
+	defer c.persistenceOperation.Unlock()
+	saveErrors := make([]error, len(items))
+	failed := -1
+	err := c.update(func(tx *bbolt.Tx) error {
+		for index, item := range items {
+			if !c.persistenceItemCurrent(item) {
+				continue
+			}
+			saveErr := c.savePersistenceItem(tx, item)
+			if saveErr != nil {
+				failed = index
+				return saveErr
 			}
 		}
-		c.persistenceOperation.Unlock()
+		return nil
+	})
+	if err == nil {
+		return saveErrors
+	}
+	if failed == -1 || len(items) == 1 {
+		// The transaction itself failed, for example because the disk is full.
+		for index := range saveErrors {
+			saveErrors[index] = err
+		}
+		return saveErrors
+	}
+	// One entry was refused; it must not take the others with it.
+	for index, item := range items {
+		if !c.persistenceItemCurrent(item) {
+			continue
+		}
+		saveErrors[index] = c.update(func(tx *bbolt.Tx) error { return c.savePersistenceItem(tx, item) })
+	}
+	return saveErrors
+}
 
-		c.finishPersistenceItem(item, saveErr)
+func (c *CacheFile) savePersistenceItem(tx *bbolt.Tx, item persistenceItem) error {
+	switch item.kind {
+	case persistenceDNS:
+		return c.saveDNSCacheTx(tx, item.key.TransportName, item.key.QuestionName, item.key.QType, item.dnsEntry.rawMessage, item.dnsEntry.expireAt)
+	case persistenceRDRC:
+		return c.saveRDRCTx(tx, item.key.TransportName, item.key.QuestionName, item.key.QType, item.rdrcEntry.expiresAt)
+	case persistenceFakeIP:
+		return storeFakeIPTx(tx, item.address, item.fakeEntry.domain)
+	case persistenceFakeIPMetadata:
+		return saveFakeIPMetadataTx(tx, item.metadata.metadata)
+	default:
+		return nil
 	}
 }
 
@@ -248,7 +305,9 @@ func (c *CacheFile) finishPersistenceItem(item persistenceItem, saveErr error) {
 	if c.pendingBytes < 0 {
 		c.pendingBytes = 0
 	}
-	if saveErr != nil && !errors.Is(saveErr, os.ErrClosed) {
+	if !errors.Is(saveErr, os.ErrClosed) {
+		// Only the state of the last save matters: a failure that has since
+		// recovered must not fail Close.
 		c.persistenceErr = saveErr
 	}
 	c.persistenceAccess.Unlock()

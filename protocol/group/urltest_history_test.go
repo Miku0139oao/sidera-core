@@ -2,7 +2,9 @@ package group
 
 import (
 	"context"
+	"maps"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -10,6 +12,7 @@ import (
 	"github.com/Miku0139oao/sidera-core/adapter/outbound"
 	"github.com/Miku0139oao/sidera-core/common/interrupt"
 	"github.com/Miku0139oao/sidera-core/common/urltest"
+	"github.com/Miku0139oao/sidera-core/log"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -17,6 +20,23 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+type stubOutboundManager map[string]adapter.Outbound
+
+func (m stubOutboundManager) Start(adapter.StartStage) error { return nil }
+func (m stubOutboundManager) Close() error                   { return nil }
+func (m stubOutboundManager) Outbounds() []adapter.Outbound  { return slices.Collect(maps.Values(m)) }
+func (m stubOutboundManager) Default() adapter.Outbound      { return nil }
+func (m stubOutboundManager) Remove(string) error            { return nil }
+
+func (m stubOutboundManager) Outbound(tag string) (adapter.Outbound, bool) {
+	member, loaded := m[tag]
+	return member, loaded
+}
+
+func (m stubOutboundManager) Create(context.Context, adapter.Router, log.ContextLogger, string, string, any) error {
+	return nil
+}
 
 type dialErrorOutbound struct {
 	outbound.Adapter
@@ -39,7 +59,16 @@ func (o *dialErrorOutbound) ListenPacket(context.Context, M.Socksaddr) (net.Pack
 }
 
 func newURLTestForHistoryTest(history *urltest.HistoryStorage, outbounds []adapter.Outbound, selected adapter.Outbound) *URLTest {
+	members := make(stubOutboundManager)
+	for _, member := range outbounds {
+		members[member.Tag()] = member
+		if selector, isSelector := member.(*Selector); isSelector {
+			maps.Copy(members, selector.outbounds)
+		}
+	}
 	group := &URLTestGroup{
+		ctx:                          context.Background(),
+		outbound:                     members,
 		logger:                       logger.NOP(),
 		outbounds:                    outbounds,
 		history:                      history,
@@ -82,6 +111,7 @@ func TestURLTestDialDeletesRealTagHistoryOnFailure(t *testing.T) {
 	history.StoreURLTestHistory("other", &adapter.URLTestHistory{Time: time.Now(), Delay: 20})
 	_, err := urlTest.DialContext(context.Background(), N.NetworkTCP, M.Socksaddr{Fqdn: "example.com", Port: 443})
 	require.Error(t, err)
+	urlTest.group.workerGroup.Wait()
 	require.Nil(t, history.LoadURLTestHistory("real"))
 	require.NotNil(t, history.LoadURLTestHistory("other"))
 	require.Equal(t, "other", urlTest.group.selected(N.NetworkTCP).Tag())

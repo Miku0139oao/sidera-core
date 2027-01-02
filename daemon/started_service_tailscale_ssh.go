@@ -19,6 +19,8 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type windowChangeRequest struct {
@@ -32,19 +34,19 @@ func (s *StartedService) StartTailscaleSSHSession(
 	server grpc.BidiStreamingServer[TailscaleSSHClientMessage, TailscaleSSHServerMessage],
 ) error {
 	ctx := server.Context()
-	err := s.waitForStarted(ctx)
+	boxService, err := s.waitForStartedInstance(ctx)
 	if err != nil {
 		return err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	firstMessage, err := server.Recv()
 	if err != nil {
 		return err
 	}
 	start := firstMessage.GetStart()
+	if start == nil {
+		return status.Error(codes.InvalidArgument, "the first message must start the session")
+	}
 
 	hostKeys := make([]ssh.PublicKey, 0, len(start.HostKeys))
 	for _, line := range start.HostKeys {

@@ -383,13 +383,20 @@ func (c *ServerHTTPConn) Write(b []byte) (n int, err error) {
 
 type HTTP2ConnWrapper struct {
 	N.ExtendedConn
-	access sync.Mutex
-	closed atomic.Bool
+	access         sync.Mutex
+	closed         atomic.Bool
+	responseWriter http.ResponseWriter
+	responseAccess sync.Mutex
+	responseDone   bool
 }
 
-func NewHTTP2Wrapper(conn net.Conn) *HTTP2ConnWrapper {
+// NewHTTP2Wrapper wraps the server side of an HTTP/2 stream. The response writer
+// is used to abort a write that is blocked on flow control; it may be nil if
+// closing conn already does that.
+func NewHTTP2Wrapper(conn net.Conn, responseWriter http.ResponseWriter) *HTTP2ConnWrapper {
 	return &HTTP2ConnWrapper{
-		ExtendedConn: bufio.NewExtendedConn(conn),
+		ExtendedConn:   bufio.NewExtendedConn(conn),
+		responseWriter: responseWriter,
 	}
 }
 
@@ -416,17 +423,35 @@ func (w *HTTP2ConnWrapper) CloseWrapper() {
 	// Serialize with Write/WriteBuffer: the h2 ResponseWriter is only valid while
 	// ServeHTTP is running, so once this returns no write may still be in flight.
 	w.access.Lock()
-	defer w.access.Unlock()
 	w.closed.Store(true)
+	w.access.Unlock()
+	w.responseAccess.Lock()
+	w.responseDone = true
+	w.responseAccess.Unlock()
+}
+
+// abortWrite resets the stream if a write is in flight. The handler is still
+// waiting for that write in CloseWrapper then, so the response writer is valid.
+func (w *HTTP2ConnWrapper) abortWrite() {
+	w.responseAccess.Lock()
+	defer w.responseAccess.Unlock()
+	if w.responseWriter == nil || w.responseDone {
+		return
+	}
+	if w.access.TryLock() {
+		w.access.Unlock()
+		return
+	}
+	_ = http.NewResponseController(w.responseWriter).SetWriteDeadline(time.Unix(1, 0))
 }
 
 func (w *HTTP2ConnWrapper) Close() error {
-	// Close the underlying connection before waiting on the write lock: an
-	// in-flight Write may be blocked on HTTP/2 flow control and only releases
-	// once the stream is torn down. Server.ServeHTTP calls CloseWrapper directly
-	// after the handler finished, where no write can still be pending.
+	// An in-flight Write may be blocked on HTTP/2 flow control until the stream
+	// is torn down, so Close must not wait for the write lock. ServeHTTP does
+	// that in CloseWrapper before it returns.
+	w.closed.Store(true)
 	closeErr := w.ExtendedConn.Close()
-	w.CloseWrapper()
+	w.abortWrite()
 	return closeErr
 }
 

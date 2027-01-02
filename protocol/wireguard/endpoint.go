@@ -76,6 +76,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		udpTimeout = C.UDPTimeout
 	}
 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
+	interfaceFinder := S.NewExcludingInterfaceFinder(networkManager.InterfaceFinder(), options.Name)
 	wgEndpoint, err := wireguard.NewEndpoint(wireguard.EndpointOptions{
 		Context:         ctx,
 		Logger:          logger,
@@ -86,10 +87,10 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		UDPMapping:      tun.NATMapping(options.UDPMapping),
 		UDPFiltering:    tun.NATFiltering(options.UDPFiltering),
 		UDPNATMax:       options.UDPNATMax,
-		InterfaceFinder: networkManager.InterfaceFinder(),
+		InterfaceFinder: interfaceFinder,
 		EgressPoolOptions: tun.UDPEgressPoolOptions{
 			Logger:           logger,
-			InterfaceFinder:  S.NewExcludingInterfaceFinder(networkManager.InterfaceFinder(), []string{options.Name}),
+			InterfaceFinder:  interfaceFinder,
 			InterfaceMonitor: networkManager.InterfaceMonitor(),
 			IsExempt: func() bool {
 				return networkManager.AutoRedirectOutputMark() != 0

@@ -58,16 +58,19 @@ type Transport struct {
 	bindInterface           atomic.Pointer[control.Interface]
 	updateAccess            sync.Mutex
 	updateCancel            context.CancelFunc
-	transportLock           sync.RWMutex
-	updatedAt               time.Time
-	lastError               error
-	servers                 []M.Socksaddr
-	serverTransports        []adapter.DNSTransport
-	refreshing              atomic.Bool
-	search                  []string
-	ndots                   int
-	attempts                int
-	optional                bool
+	// fetchAccess serializes DHCP exchanges. It is taken before transportLock,
+	// which guards the results and is never held during an exchange.
+	fetchAccess      sync.Mutex
+	transportLock    sync.RWMutex
+	updatedAt        time.Time
+	lastError        error
+	servers          []M.Socksaddr
+	serverTransports []adapter.DNSTransport
+	refreshing       atomic.Bool
+	search           []string
+	ndots            int
+	attempts         int
+	optional         bool
 	// fetchServersHook replaces the DHCP exchange in tests.
 	fetchServersHook func(ctx context.Context, iface *control.Interface) error
 }
@@ -225,6 +228,7 @@ func (t *Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callba
 	updatedAt := t.updatedAt
 	lastError := t.lastError
 	serverTransports := t.serverTransports
+	search := t.search
 	t.transportLock.RUnlock()
 	if lastError != nil {
 		if time.Since(updatedAt) >= C.DHCPTimeout {
@@ -240,7 +244,7 @@ func (t *Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callba
 	if time.Since(updatedAt) >= C.DHCPTTL {
 		t.startRefresh()
 	}
-	t.exchangeWithTransports(ctx, message, serverTransports, callback)
+	t.exchangeWithTransports(ctx, message, serverTransports, search, callback)
 }
 
 func (t *Transport) exchangeCold(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
@@ -251,12 +255,13 @@ func (t *Transport) exchangeCold(ctx context.Context, message *mDNS.Msg, callbac
 	}
 	t.transportLock.RLock()
 	serverTransports := t.serverTransports
+	search := t.search
 	t.transportLock.RUnlock()
 	if len(serverTransports) == 0 {
 		callback(nil, E.New("dhcp: empty DNS servers from response"))
 		return
 	}
-	t.exchangeWithTransports(ctx, message, serverTransports, callback)
+	t.exchangeWithTransports(ctx, message, serverTransports, search, callback)
 }
 
 func (t *Transport) Fetch() []M.Socksaddr {
@@ -278,27 +283,24 @@ func (t *Transport) Fetch() []M.Socksaddr {
 }
 
 func (t *Transport) fetch() error {
-	t.transportLock.RLock()
-	updatedAt := t.updatedAt
-	lastError := t.lastError
-	t.transportLock.RUnlock()
-	if lastError != nil {
-		if time.Since(updatedAt) < C.DHCPTimeout {
-			return lastError
-		}
-	} else if time.Since(updatedAt) < C.DHCPTTL {
-		return nil
+	if fresh, err := t.freshResult(); fresh {
+		return err
 	}
-	t.transportLock.Lock()
-	defer t.transportLock.Unlock()
-	if t.lastError != nil {
-		if time.Since(t.updatedAt) < C.DHCPTimeout {
-			return t.lastError
-		}
-	} else if time.Since(t.updatedAt) < C.DHCPTTL {
-		return nil
+	t.fetchAccess.Lock()
+	defer t.fetchAccess.Unlock()
+	if fresh, err := t.freshResult(); fresh {
+		return err
 	}
 	return t.updateServers(t.baseContext())
+}
+
+func (t *Transport) freshResult() (bool, error) {
+	t.transportLock.RLock()
+	defer t.transportLock.RUnlock()
+	if t.lastError != nil {
+		return time.Since(t.updatedAt) < C.DHCPTimeout, t.lastError
+	}
+	return time.Since(t.updatedAt) < C.DHCPTTL, nil
 }
 
 func (t *Transport) startRefresh() {
@@ -319,15 +321,12 @@ func (t *Transport) startRefresh0(force bool) {
 	}
 	go func() {
 		defer t.refreshing.Store(false)
-		t.transportLock.Lock()
-		defer t.transportLock.Unlock()
+		t.fetchAccess.Lock()
+		defer t.fetchAccess.Unlock()
 		if lifecycleCtx.Err() != nil {
 			return
 		}
-		if !force && t.lastError != nil && time.Since(t.updatedAt) < C.DHCPTimeout {
-			return
-		}
-		if t.lastError == nil && time.Since(t.updatedAt) < C.DHCPTTL {
+		if fresh, lastError := t.freshResult(); fresh && (!force || lastError == nil) {
 			return
 		}
 		err := t.updateServers(lifecycleCtx)
@@ -375,6 +374,8 @@ func (t *Transport) fetchInterface() (*control.Interface, error) {
 }
 
 func (t *Transport) storeFailure(err error) {
+	t.transportLock.Lock()
+	defer t.transportLock.Unlock()
 	t.closeServerTransports()
 	t.servers = nil
 	t.search = nil
@@ -402,15 +403,18 @@ func (t *Transport) updateServers(ctx context.Context) error {
 		}
 		t.storeFailure(err)
 		return err
-	} else if len(t.servers) == 0 {
-		err = E.New("dhcp: empty DNS servers response")
-		t.storeFailure(err)
-		return err
-	} else {
+	}
+	t.transportLock.Lock()
+	if len(t.servers) > 0 {
 		t.lastError = nil
 		t.updatedAt = time.Now()
+		t.transportLock.Unlock()
 		return nil
 	}
+	t.transportLock.Unlock()
+	err = E.New("dhcp: empty DNS servers response")
+	t.storeFailure(err)
+	return err
 }
 
 func (t *Transport) notifyBindInterfaceUpdate(interfaces []control.Interface) {
@@ -453,18 +457,19 @@ func (t *Transport) interfaceUpdated(defaultInterface *control.Interface, flags 
 	}
 	go func() {
 		defer updateCancel()
-		t.transportLock.Lock()
+		t.fetchAccess.Lock()
+		defer t.fetchAccess.Unlock()
 		if updateContext.Err() != nil {
-			t.transportLock.Unlock()
 			return
 		}
+		t.transportLock.Lock()
 		t.updatedAt = time.Time{}
 		t.lastError = nil
 		t.servers = nil
 		t.search = nil
 		t.closeServerTransports()
-		err := t.updateServers(updateContext)
 		t.transportLock.Unlock()
+		err := t.updateServers(updateContext)
 		if err == nil || updateContext.Err() != nil {
 			return
 		}
@@ -563,6 +568,10 @@ func (t *Transport) fetchServersResponse(ctx context.Context, iface *control.Int
 }
 
 func (t *Transport) recreateServers(ctx context.Context, iface *control.Interface, dhcpPacket *dhcpv4.DHCPv4) error {
+	// Close cancels the context before it takes the lock, so nothing is
+	// installed after it released the servers.
+	t.transportLock.Lock()
+	defer t.transportLock.Unlock()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

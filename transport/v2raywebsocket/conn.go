@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	C "github.com/Miku0139oao/sidera-core/constant"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -20,6 +19,8 @@ import (
 	"github.com/sagernet/ws"
 	"github.com/sagernet/ws/wsutil"
 )
+
+const closeFrameTimeout = time.Second
 
 type WebsocketConn struct {
 	net.Conn
@@ -55,10 +56,14 @@ func NewConn(conn net.Conn, remoteAddr net.Addr, state ws.State) *WebsocketConn 
 func (c *WebsocketConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		_ = c.Conn.SetWriteDeadline(time.Now().Add(C.TCPTimeout))
-		c.writeAccess.Lock()
-		frameErr := c.Writer.writeFrame(ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, ""))
-		c.writeAccess.Unlock()
+		var frameErr error
+		// A write that is still in flight may be blocked by a stalled peer. Skip
+		// the close frame then instead of waiting for it.
+		if c.writeAccess.TryLock() {
+			_ = c.Conn.SetWriteDeadline(time.Now().Add(closeFrameTimeout))
+			frameErr = c.Writer.writeFrame(ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, ""))
+			c.writeAccess.Unlock()
+		}
 		closeErr := c.Conn.Close()
 		if frameErr != nil {
 			c.closeErr = frameErr

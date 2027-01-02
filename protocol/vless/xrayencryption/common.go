@@ -138,12 +138,15 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 	}
 
 	peerHeader := [5]byte{}
-	if _, err := io.ReadFull(c.Conn, peerHeader[:]); err != nil {
-		return 0, err
+	_, err := io.ReadFull(c.Conn, peerHeader[:])
+	var l int
+	if err == nil {
+		l, err = DecodeHeader(peerHeader[:])
 	}
-	l, err := DecodeHeader(peerHeader[:])
 	if err != nil {
-		if c.Client != nil {
+		// A server that rejects the 0-RTT ticket answers with noise. XorConn
+		// decodes the headers as well and reports the same error first.
+		if c.Client != nil && errors.Is(err, errInvalidHeader) {
 			c.Client.RWLock.Lock()
 			if bytes.HasPrefix(c.UnitedKey, c.Client.PfsKey) {
 				c.Client.Expire = time.Now()
@@ -253,13 +256,15 @@ func EncodeHeader(header []byte, length int) {
 	header[4] = byte(length)
 }
 
+var errInvalidHeader = errors.New("invalid header")
+
 func DecodeHeader(header []byte) (int, error) {
 	if len(header) < 5 {
-		return 0, fmt.Errorf("invalid header: %v", header)
+		return 0, fmt.Errorf("%w: %v", errInvalidHeader, header)
 	}
 	length := int(header[3])<<8 | int(header[4])
 	if header[0] != 23 || header[1] != 3 || header[2] != 3 || length < 17 || length > maxRecordSize {
-		return 0, fmt.Errorf("invalid header: %v", header[:5])
+		return 0, fmt.Errorf("%w: %v", errInvalidHeader, header[:5])
 	}
 	return length, nil
 }

@@ -395,7 +395,9 @@ func (m *TransportManager) Create(ctx context.Context, logger log.ContextLogger,
 	started := m.started
 	managerStage := m.stage
 	existingTransport, replacing := m.transportByTag[tag]
-	willBeDefault := tag == m.defaultTag || m.defaultTag == "" && (m.defaultTransport == nil || m.defaultTransport == existingTransport)
+	willBeDefault := tag == m.defaultTag ||
+		m.defaultTag == "" && m.defaultTransport == nil ||
+		replacing && m.defaultTransport == existingTransport
 	currentFakeIP := m.fakeIPTransport
 	m.access.Unlock()
 

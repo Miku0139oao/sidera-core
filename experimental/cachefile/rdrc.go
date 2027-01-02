@@ -77,24 +77,26 @@ func (c *CacheFile) SaveRDRC(transportName string, qName string, qType uint16) e
 }
 
 func (c *CacheFile) saveRDRCAt(transportName string, qName string, qType uint16, expiration time.Time) error {
-	expiresAt := buf.Get(8)
-	defer buf.Put(expiresAt)
+	return c.batch(func(tx *bbolt.Tx) error { return c.saveRDRCTx(tx, transportName, qName, qType, expiration) })
+}
+
+func (c *CacheFile) saveRDRCTx(tx *bbolt.Tx, transportName string, qName string, qType uint16, expiration time.Time) error {
+	// bbolt keeps a reference to the value until the transaction ends.
+	expiresAt := make([]byte, 8)
 	binary.BigEndian.PutUint64(expiresAt, uint64(expiration.Unix()))
-	return c.batch(func(tx *bbolt.Tx) error {
-		bucket, err := c.createBucket(tx, bucketRDRC)
-		if err != nil {
-			return err
-		}
-		bucket, err = bucket.CreateBucketIfNotExists([]byte(transportName))
-		if err != nil {
-			return err
-		}
-		key := buf.Get(2 + len(qName))
-		binary.BigEndian.PutUint16(key, qType)
-		copy(key[2:], qName)
-		defer buf.Put(key)
-		return bucket.Put(key, expiresAt)
-	})
+	bucket, err := c.createBucket(tx, bucketRDRC)
+	if err != nil {
+		return err
+	}
+	bucket, err = bucket.CreateBucketIfNotExists([]byte(transportName))
+	if err != nil {
+		return err
+	}
+	key := buf.Get(2 + len(qName))
+	binary.BigEndian.PutUint16(key, qType)
+	copy(key[2:], qName)
+	defer buf.Put(key)
+	return bucket.Put(key, expiresAt)
 }
 
 func (c *CacheFile) SaveRDRCAsync(transportName string, qName string, qType uint16, targetLogger logger.Logger) {

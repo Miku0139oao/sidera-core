@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
+	interfaceFilter "github.com/Miku0139oao/sidera-core/common"
 	transportDevice "github.com/Miku0139oao/sidera-core/transport/device"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
@@ -107,6 +108,7 @@ func (w *systemDevice) Start() error {
 	if err != nil {
 		return err
 	}
+	interfaceFilter.ExcludeInterface(w.options.InterfaceFinder, tunOptions.Name)
 	err = tunInterface.Start()
 	if err != nil {
 		tunInterface.Close()

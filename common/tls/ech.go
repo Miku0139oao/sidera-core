@@ -133,13 +133,11 @@ type echClientConfigWithSessionIDGenerator struct {
 }
 
 func (s *echClientConfigWithSessionIDGenerator) SetSessionIDGenerator(generator func(clientHello []byte, sessionID []byte) error) {
-	// This only assigns a field, so holding the config lock across it cannot
-	// block on I/O; it keeps the write ordered with generation cloning.
-	s.access.Lock()
-	defer s.access.Unlock()
-	if idConfig, loaded := s.config.(WithSessionIDGenerator); loaded {
-		idConfig.SetSessionIDGenerator(generator)
-	}
+	s.mutate(func(config ECHCapableConfig) {
+		if idConfig, loaded := config.(WithSessionIDGenerator); loaded {
+			idConfig.SetSessionIDGenerator(generator)
+		}
+	})
 }
 
 func (s *echClientConfigWithSessionIDGenerator) Clone() Config {
@@ -232,6 +230,10 @@ func (s *ECHClientConfig) SetECHRetryConfigList(configList []byte) {
 	s.access.Lock()
 	s.updateECHConfigLocked(configList)
 	s.retryPending = true
+	// The list comes from the server itself and is newer than the DNS record
+	// that was just rejected, so do not refresh from DNS right away.
+	s.lastUpdate = time.Now()
+	s.lastTTL = max(s.lastTTL, minECHRetryLifetime)
 	s.access.Unlock()
 }
 
@@ -268,6 +270,8 @@ func (s *ECHClientConfig) updateECHConfigLocked(configList []byte) {
 	config.SetECHConfigList(append([]byte(nil), configList...))
 	s.config = config
 }
+
+const minECHRetryLifetime = time.Minute
 
 type echFetchContextKey struct{}
 

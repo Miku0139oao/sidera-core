@@ -150,18 +150,18 @@ func (s *StartedService) updateStatusError(err error) error {
 
 func (s *StartedService) waitForStarted(ctx context.Context) error {
 	s.serviceAccess.RLock()
-	currentStatus := s.serviceStatus.Status
-	s.serviceAccess.RUnlock()
-
-	switch currentStatus {
+	switch s.serviceStatus.Status {
 	case ServiceStatus_STARTED:
+		s.serviceAccess.RUnlock()
 		return nil
 	case ServiceStatus_STARTING:
 	default:
+		s.serviceAccess.RUnlock()
 		return os.ErrInvalid
 	}
-
+	// Subscribe before releasing the lock, or the next status could be missed.
 	subscription, done, err := s.serviceStatusObserver.Subscribe()
+	s.serviceAccess.RUnlock()
 	if err != nil {
 		return err
 	}
@@ -186,6 +186,21 @@ func (s *StartedService) waitForStarted(ctx context.Context) error {
 			return os.ErrClosed
 		}
 	}
+}
+
+// waitForStartedInstance returns the running instance. The service can be
+// stopped again right after it was reported as started.
+func (s *StartedService) waitForStartedInstance(ctx context.Context) (*Instance, error) {
+	err := s.waitForStarted(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.serviceAccess.RLock()
+	defer s.serviceAccess.RUnlock()
+	if s.serviceStatus.Status != ServiceStatus_STARTED || s.instance == nil {
+		return nil, os.ErrInvalid
+	}
+	return s.instance, nil
 }
 
 func (s *StartedService) StartOrReloadService(ctx context.Context, profileContent string, options *OverrideOptions) error {
@@ -219,6 +234,12 @@ func (s *StartedService) StartOrReloadService(ctx context.Context, profileConten
 	s.serviceAccess.Unlock()
 	err = instance.Start()
 	s.serviceAccess.Lock()
+	if s.instance != instance {
+		// Closed, and possibly already replaced, while it was starting.
+		s.serviceAccess.Unlock()
+		_ = instance.Close()
+		return nil
+	}
 	if s.serviceStatus.Status != ServiceStatus_STARTING {
 		s.serviceAccess.Unlock()
 		return nil
@@ -275,7 +296,10 @@ func (s *StartedService) SubscribeServiceStatus(empty *emptypb.Empty, server grp
 		return err
 	}
 	defer s.serviceStatusObserver.UnSubscribe(subscription)
-	err = server.Send(s.serviceStatus)
+	s.serviceAccess.RLock()
+	currentStatus := s.serviceStatus
+	s.serviceAccess.RUnlock()
+	err = server.Send(currentStatus)
 	if err != nil {
 		return err
 	}
@@ -711,13 +735,10 @@ func (s *StartedService) SetGroupExpand(ctx context.Context, request *SetGroupEx
 }
 
 func (s *StartedService) SubscribeConnections(request *SubscribeConnectionsRequest, server grpc.ServerStreamingServer[ConnectionEvents]) error {
-	err := s.waitForStarted(server.Context())
+	boxService, err := s.waitForStartedInstance(server.Context())
 	if err != nil {
 		return err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	trafficManager := boxService.trafficManager
 	if trafficManager == nil {
@@ -1288,13 +1309,10 @@ func (s *StartedService) StartNetworkQualityTest(
 	request *NetworkQualityTestRequest,
 	server grpc.ServerStreamingServer[NetworkQualityTestProgress],
 ) error {
-	err := s.waitForStarted(server.Context())
+	boxService, err := s.waitForStartedInstance(server.Context())
 	if err != nil {
 		return err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	outbound, err := resolveOutbound(boxService, request.OutboundTag)
 	if err != nil {
@@ -1334,13 +1352,10 @@ func (s *StartedService) StartSTUNTest(
 	request *STUNTestRequest,
 	server grpc.ServerStreamingServer[STUNTestProgress],
 ) error {
-	err := s.waitForStarted(server.Context())
+	boxService, err := s.waitForStartedInstance(server.Context())
 	if err != nil {
 		return err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	outbound, err := resolveOutbound(boxService, request.OutboundTag)
 	if err != nil {
@@ -1370,13 +1385,10 @@ func (s *StartedService) SubscribeTailscaleStatus(
 	_ *emptypb.Empty,
 	server grpc.ServerStreamingServer[TailscaleStatusUpdate],
 ) error {
-	err := s.waitForStarted(server.Context())
+	boxService, err := s.waitForStartedInstance(server.Context())
 	if err != nil {
 		return err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	endpointManager := service.FromContext[adapter.EndpointManager](boxService.ctx)
 	if endpointManager == nil {
@@ -1513,13 +1525,10 @@ func (s *StartedService) StartTailscalePing(
 	request *TailscalePingRequest,
 	server grpc.ServerStreamingServer[TailscalePingResponse],
 ) error {
-	err := s.waitForStarted(server.Context())
+	boxService, err := s.waitForStartedInstance(server.Context())
 	if err != nil {
 		return err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	var provider adapter.TailscaleEndpoint
 	if request.EndpointTag != "" {
@@ -1565,13 +1574,10 @@ func (s *StartedService) StartTailscalePing(
 }
 
 func (s *StartedService) SetTailscaleExitNode(ctx context.Context, request *SetTailscaleExitNodeRequest) (*emptypb.Empty, error) {
-	err := s.waitForStarted(ctx)
+	boxService, err := s.waitForStartedInstance(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	endpoint, err := resolveTailscaleEndpoint(boxService, request.EndpointTag)
 	if err != nil {
@@ -1589,13 +1595,10 @@ func (s *StartedService) SetTailscaleExitNode(ctx context.Context, request *SetT
 }
 
 func (s *StartedService) TailscaleLogout(ctx context.Context, request *TailscaleLogoutRequest) (*emptypb.Empty, error) {
-	err := s.waitForStarted(ctx)
+	boxService, err := s.waitForStartedInstance(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	endpoint, err := resolveTailscaleEndpoint(boxService, request.EndpointTag)
 	if err != nil {
@@ -1616,13 +1619,10 @@ func (s *StartedService) SubscribeOpenConnectStatus(
 	_ *emptypb.Empty,
 	server grpc.ServerStreamingServer[OpenConnectStatusUpdate],
 ) error {
-	err := s.waitForStarted(server.Context())
+	boxService, err := s.waitForStartedInstance(server.Context())
 	if err != nil {
 		return err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	endpointManager := service.FromContext[adapter.EndpointManager](boxService.ctx)
 	selectedLocale := locale.FromContext(server.Context())
@@ -1686,13 +1686,10 @@ func openConnectEndpointStatusToProto(tag string, endpointStatus adapter.OpenCon
 }
 
 func (s *StartedService) SubmitOpenConnectAuthResponse(ctx context.Context, request *OpenConnectAuthResponseSubmission) (*emptypb.Empty, error) {
-	err := s.waitForStarted(ctx)
+	boxService, err := s.waitForStartedInstance(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	endpoint, err := resolveEndpoint[adapter.OpenConnectEndpoint](boxService, request.EndpointTag, C.TypeOpenConnect, "OpenConnect client")
 	if err != nil {
@@ -1723,13 +1720,10 @@ func (s *StartedService) SubmitOpenConnectAuthResponse(ctx context.Context, requ
 }
 
 func (s *StartedService) CancelOpenConnectAuthChallenge(ctx context.Context, request *OpenConnectAuthChallengeCancel) (*emptypb.Empty, error) {
-	err := s.waitForStarted(ctx)
+	boxService, err := s.waitForStartedInstance(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	endpoint, err := resolveEndpoint[adapter.OpenConnectEndpoint](boxService, request.EndpointTag, C.TypeOpenConnect, "OpenConnect client")
 	if err != nil {
@@ -1746,13 +1740,10 @@ func (s *StartedService) SubscribeOpenVPNStatus(
 	_ *emptypb.Empty,
 	server grpc.ServerStreamingServer[OpenVPNStatusUpdate],
 ) error {
-	err := s.waitForStarted(server.Context())
+	boxService, err := s.waitForStartedInstance(server.Context())
 	if err != nil {
 		return err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	endpointManager := service.FromContext[adapter.EndpointManager](boxService.ctx)
 	selectedLocale := locale.FromContext(server.Context())
@@ -1831,13 +1822,10 @@ func openVPNTunnelInfoToProto(tunnelInfo *adapter.OpenVPNTunnelInfo) *OpenVPNTun
 }
 
 func (s *StartedService) SubmitOpenVPNChallengeResponse(ctx context.Context, request *OpenVPNChallengeSubmission) (*emptypb.Empty, error) {
-	err := s.waitForStarted(ctx)
+	boxService, err := s.waitForStartedInstance(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	endpoint, err := resolveEndpoint[adapter.OpenVPNEndpoint](boxService, request.EndpointTag, C.TypeOpenVPNClient, "OpenVPN client")
 	if err != nil {
@@ -1855,13 +1843,10 @@ func (s *StartedService) SubmitOpenVPNChallengeResponse(ctx context.Context, req
 }
 
 func (s *StartedService) CancelOpenVPNChallenge(ctx context.Context, request *OpenVPNChallengeCancel) (*emptypb.Empty, error) {
-	err := s.waitForStarted(ctx)
+	boxService, err := s.waitForStartedInstance(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s.serviceAccess.RLock()
-	boxService := s.instance
-	s.serviceAccess.RUnlock()
 
 	endpoint, err := resolveEndpoint[adapter.OpenVPNEndpoint](boxService, request.EndpointTag, C.TypeOpenVPNClient, "OpenVPN client")
 	if err != nil {

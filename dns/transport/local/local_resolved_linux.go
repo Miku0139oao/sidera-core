@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,10 +70,27 @@ type DBusResolvedResolver struct {
 	systemBus         resolvedSystemBus
 	savedServerSet    atomic.Pointer[resolvedServerSet]
 	closeOnce         sync.Once
+	updateAccess      sync.Mutex
+	closed            bool
 }
 
 type resolvedServerSet struct {
-	servers []resolvedServer
+	specification resolvedServerSetSpecification
+	servers       []resolvedServer
+}
+
+type resolvedServerSetSpecification struct {
+	interfaceName  string
+	interfaceIndex int
+	dnsOverTLSMode string
+	servers        []resolvedServerSpecification
+}
+
+func (s resolvedServerSetSpecification) equal(other resolvedServerSetSpecification) bool {
+	return s.interfaceName == other.interfaceName &&
+		s.interfaceIndex == other.interfaceIndex &&
+		s.dnsOverTLSMode == other.dnsOverTLSMode &&
+		slices.Equal(s.servers, other.servers)
 }
 
 type resolvedServer struct {
@@ -136,15 +154,19 @@ func (t *DBusResolvedResolver) Start() error {
 func (t *DBusResolvedResolver) Close() error {
 	var closeErr error
 	t.closeOnce.Do(func() {
-		serverSet := t.savedServerSet.Swap(nil)
-		if serverSet != nil {
-			closeErr = serverSet.Close()
+		// Closing the bus first ends an update that waits for a reply.
+		if t.systemBus != nil {
+			_ = t.systemBus.Close()
 		}
 		if t.interfaceCallback != nil {
 			t.interfaceMonitor.UnregisterCallback(t.interfaceCallback)
 		}
-		if t.systemBus != nil {
-			_ = t.systemBus.Close()
+		t.updateAccess.Lock()
+		defer t.updateAccess.Unlock()
+		t.closed = true
+		serverSet := t.savedServerSet.Swap(nil)
+		if serverSet != nil {
+			closeErr = serverSet.Close()
 		}
 	})
 	return closeErr
@@ -167,18 +189,17 @@ func (t *DBusResolvedResolver) Exchange(ctx context.Context, message *mDNS.Msg) 
 	serverSet := t.savedServerSet.Load()
 	if serverSet == nil {
 		var err error
-		serverSet, err = t.checkResolved(context.Background())
+		serverSet, err = t.refreshServerSet()
 		if err != nil {
 			return nil, err
-		}
-		previousServerSet := t.savedServerSet.Swap(serverSet)
-		if previousServerSet != nil {
-			_ = previousServerSet.Close()
 		}
 	}
 	response, err := t.exchangeServerSet(ctx, message, serverSet)
 	if err == nil {
 		return response, nil
+	}
+	if ctx.Err() != nil {
+		return nil, err
 	}
 	t.updateStatus()
 	refreshedServerSet := t.savedServerSet.Load()
@@ -199,6 +220,10 @@ func (t *DBusResolvedResolver) ExchangeAsync(ctx context.Context, message *mDNS.
 	t.exchangeServerSetAsync(ctx, message, serverSet, func(response *mDNS.Msg, err error) {
 		if err == nil {
 			callback(response, nil)
+			return
+		}
+		if ctx.Err() != nil {
+			callback(nil, err)
 			return
 		}
 		go func() {
@@ -255,8 +280,23 @@ func (t *DBusResolvedResolver) loopUpdateStatus(signalChan <-chan *dbus.Signal) 
 }
 
 func (t *DBusResolvedResolver) updateStatus() {
-	serverSet, err := t.checkResolved(context.Background())
-	oldServerSet := t.savedServerSet.Swap(serverSet)
+	_, _ = t.refreshServerSet()
+}
+
+// refreshServerSet keeps the current servers if the link configuration did not
+// change, because replacing them fails every query in progress.
+func (t *DBusResolvedResolver) refreshServerSet() (*resolvedServerSet, error) {
+	t.updateAccess.Lock()
+	defer t.updateAccess.Unlock()
+	if t.closed {
+		return nil, os.ErrClosed
+	}
+	oldServerSet := t.savedServerSet.Load()
+	serverSet, err := t.checkResolved(context.Background(), oldServerSet)
+	if err == nil && serverSet == oldServerSet {
+		return serverSet, nil
+	}
+	t.savedServerSet.Store(serverSet)
 	if oldServerSet != nil {
 		_ = oldServerSet.Close()
 	}
@@ -268,10 +308,12 @@ func (t *DBusResolvedResolver) updateStatus() {
 		if oldServerSet != nil {
 			t.logger.Debug("systemd-resolved service is gone")
 		}
-		return
-	} else if oldServerSet == nil {
+		return nil, err
+	}
+	if oldServerSet == nil {
 		t.logger.Debug("using systemd-resolved service as resolver")
 	}
+	return serverSet, nil
 }
 
 func (t *DBusResolvedResolver) exchangeServerSet(ctx context.Context, message *mDNS.Msg, serverSet *resolvedServerSet) (*mDNS.Msg, error) {
@@ -293,7 +335,7 @@ func (t *DBusResolvedResolver) exchangeServerSet(ctx context.Context, message *m
 	return nil, lastError
 }
 
-func (t *DBusResolvedResolver) checkResolved(ctx context.Context) (*resolvedServerSet, error) {
+func (t *DBusResolvedResolver) checkResolved(ctx context.Context, currentServerSet *resolvedServerSet) (*resolvedServerSet, error) {
 	dbusObject := t.systemBus.Object("org.freedesktop.resolve1", "/org/freedesktop/resolve1")
 	err := dbusObject.Call("org.freedesktop.DBus.Peer.Ping", 0).Err
 	if err != nil {
@@ -341,15 +383,6 @@ func (t *DBusResolvedResolver) checkResolved(ctx context.Context) (*resolvedServ
 		}
 		return nil, E.New("link has no DNS servers configured")
 	}
-	serverDialer, err := dialer.NewDefault(t.ctx, option.DialerOptions{
-		AbstractDialerOptions: option.AbstractDialerOptions{
-			BindInterface:      defaultInterface.Name,
-			UDPFragmentDefault: true,
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
 	var serverSpecifications []resolvedServerSpecification
 	if len(linkDNSEx) > 0 {
 		for _, entry := range linkDNSEx {
@@ -371,8 +404,27 @@ func (t *DBusResolvedResolver) checkResolved(ctx context.Context) (*resolvedServ
 	if len(serverSpecifications) == 0 {
 		return nil, E.New("no valid DNS servers on link")
 	}
+	specification := resolvedServerSetSpecification{
+		interfaceName:  defaultInterface.Name,
+		interfaceIndex: defaultInterface.Index,
+		dnsOverTLSMode: dnsOverTLSMode,
+		servers:        serverSpecifications,
+	}
+	if currentServerSet != nil && currentServerSet.specification.equal(specification) {
+		return currentServerSet, nil
+	}
+	serverDialer, err := dialer.NewDefault(t.ctx, option.DialerOptions{
+		AbstractDialerOptions: option.AbstractDialerOptions{
+			BindInterface:      defaultInterface.Name,
+			UDPFragmentDefault: true,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
 	serverSet := &resolvedServerSet{
-		servers: make([]resolvedServer, 0, len(serverSpecifications)),
+		specification: specification,
+		servers:       make([]resolvedServer, 0, len(serverSpecifications)),
 	}
 	for _, serverSpecification := range serverSpecifications {
 		server, createErr := t.createResolvedServer(serverDialer, dnsOverTLSMode, serverSpecification)

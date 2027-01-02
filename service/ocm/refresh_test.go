@@ -3,8 +3,12 @@ package ocm
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -80,5 +84,43 @@ func TestWebSocketAdmissionLimitRejectsBeforeUpstreamDial(t *testing.T) {
 	service.handleWebSocket(response, request, "/responses", "user")
 	if response.Code != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, want %d", response.Code, http.StatusTooManyRequests)
+	}
+}
+
+type roundTripperFunc func(request *http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+func TestRefreshPersistsRotatedTokenWhenClosing(t *testing.T) {
+	refreshCtx, refreshCancel := context.WithCancel(t.Context())
+	credentialPath := filepath.Join(t.TempDir(), "credentials.json")
+	service := &Service{
+		ctx: t.Context(), logger: log.NewNOPFactory().Logger(),
+		httpClient: &http.Client{Transport: roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+			// The server rotated the token just before the service closes.
+			refreshCancel()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"access_token":"new","refresh_token":"rotated"}`)),
+				Request:    request,
+			}, nil
+		})},
+		credentials:    &oauthCredentials{Tokens: &tokenData{AccessToken: "old", RefreshToken: "refresh"}},
+		credentialPath: credentialPath,
+		refreshCtx:     refreshCtx, refreshCancel: refreshCancel,
+	}
+	_, err := service.refreshAccessToken()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("refresh error = %v, want context.Canceled", err)
+	}
+	content, err := os.ReadFile(credentialPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(content), "rotated") {
+		t.Fatalf("rotated refresh token was not persisted: %s", content)
 	}
 }

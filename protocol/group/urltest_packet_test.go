@@ -50,7 +50,7 @@ func TestURLTestNewPacketConnectionWrapsInterruptGroup(t *testing.T) {
 	require.Equal(t, int32(1), packetConn.closeCount.Load())
 }
 
-func TestURLTestNewPacketConnectionRoutesRejectedDialThroughHistory(t *testing.T) {
+func TestURLTestNewPacketConnectionRejectedDialKeepsMember(t *testing.T) {
 	rejectedErr := E.Cause(adapter.ErrPacketConnectionRejected, "Xray Vision rejects UDP/443")
 	metadata := adapter.InboundContext{Destination: M.Socksaddr{Fqdn: "example.com", Port: 443}}
 
@@ -69,9 +69,9 @@ func TestURLTestNewPacketConnectionRoutesRejectedDialThroughHistory(t *testing.T
 		require.Same(t, urlTest, manager.packetConnectionThis)
 		require.ErrorIs(t, manager.dialErr, adapter.ErrPacketConnectionRejected)
 		require.Nil(t, manager.packetConn)
-		require.Nil(t, history.LoadURLTestHistory("a"))
+		require.NotNil(t, history.LoadURLTestHistory("a"), "a rejected destination says nothing about the member")
 		require.NotNil(t, history.LoadURLTestHistory("b"))
-		require.Same(t, healthy, urlTest.group.selected(N.NetworkUDP))
+		require.Same(t, urlTest.group.outbounds[0], urlTest.group.selected(N.NetworkUDP))
 	})
 	t.Run("nested_selector_member", func(t *testing.T) {
 		manager := &recordingConnectionManager{}
@@ -94,9 +94,9 @@ func TestURLTestNewPacketConnectionRoutesRejectedDialThroughHistory(t *testing.T
 		require.Same(t, urlTest, manager.packetConnectionThis)
 		require.ErrorIs(t, manager.dialErr, adapter.ErrPacketConnectionRejected)
 		require.Nil(t, manager.packetConn)
-		require.Nil(t, history.LoadURLTestHistory("real"))
+		require.NotNil(t, history.LoadURLTestHistory("real"), "a rejected destination says nothing about the member")
 		require.NotNil(t, history.LoadURLTestHistory("other"))
-		require.Same(t, healthy, urlTest.group.selected(N.NetworkUDP))
+		require.Same(t, urlTest.group.outbounds[0], urlTest.group.selected(N.NetworkUDP))
 	})
 	t.Run("handler_member", func(t *testing.T) {
 		manager := &recordingConnectionManager{}
@@ -115,8 +115,8 @@ func TestURLTestNewPacketConnectionRoutesRejectedDialThroughHistory(t *testing.T
 		require.Same(t, urlTest, manager.packetConnectionThis)
 		require.ErrorIs(t, manager.dialErr, adapter.ErrPacketConnectionRejected)
 		require.Nil(t, manager.packetConn)
-		require.Nil(t, history.LoadURLTestHistory("failing"))
+		require.NotNil(t, history.LoadURLTestHistory("failing"), "a rejected destination says nothing about the member")
 		require.NotNil(t, history.LoadURLTestHistory("healthy"))
-		require.Same(t, healthy, urlTest.group.selected(N.NetworkUDP))
+		require.Same(t, urlTest.group.outbounds[0], urlTest.group.selected(N.NetworkUDP))
 	})
 }

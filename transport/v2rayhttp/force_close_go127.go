@@ -23,7 +23,10 @@ type internalTransport struct {
 }
 
 // net/http/internal/http2.clientConnPool
+//
+// Every field up to conns is required: the layout must match the runtime type.
 type clientConnPool struct {
+	t     *internalTransport //nolint:unused
 	mu    sync.Mutex
 	conns map[string][]unsafe.Pointer // key is host:port, value is []*ClientConn
 }

@@ -100,6 +100,7 @@ type systemPendingQuery struct {
 }
 
 type systemCompletion struct {
+	queryId uint64
 	pending *systemPendingQuery
 	err     error
 }
@@ -233,13 +234,19 @@ func (r *systemResolver) cancelQuery(queryId uint64, ctx context.Context) {
 	if pending == nil {
 		return
 	}
+	r.stopQuery(queryId, pending)
+	pending.callback(nil, ctx.Err())
+}
+
+// stopQuery ends the operation in mDNSResponder, which otherwise keeps it and
+// reports changes for as long as the shared connection lives.
+func (r *systemResolver) stopQuery(queryId uint64, pending *systemPendingQuery) {
 	_, err := pending.conn.Write(appendResponderHeader(make([]byte, 0, mdnsResponderHeaderLength), mdnsResponderCancelRequest, 0, queryId, 0))
 	if err != nil {
 		r.connection.Invalidate(pending.conn, err)
 	} else {
 		r.connection.Release(pending.conn, true)
 	}
-	pending.callback(nil, ctx.Err())
 }
 
 func (r *systemResolver) completeConnClosed(queryId uint64, connCtx context.Context) {
@@ -250,10 +257,10 @@ func (r *systemResolver) completeConnClosed(queryId uint64, connCtx context.Cont
 	pending.callback(nil, context.Cause(connCtx))
 }
 
-func (r *systemResolver) finish(pending *systemPendingQuery, err error) {
+func (r *systemResolver) finish(queryId uint64, pending *systemPendingQuery, err error) {
 	pending.stopContext()
 	pending.stopConn()
-	r.connection.Release(pending.conn, true)
+	r.stopQuery(queryId, pending)
 	if err != nil {
 		pending.callback(nil, err)
 		return
@@ -300,9 +307,9 @@ func (r *systemResolver) handleQueryReply(queryId uint64, reply mdnsResponderRep
 		if reply.errorCode != mdnsResponderErrNoError {
 			delete(r.queries, queryId)
 			if len(pending.answers) > 0 {
-				completions = append(completions, systemCompletion{pending: pending})
+				completions = append(completions, systemCompletion{queryId: queryId, pending: pending})
 			} else {
-				completions = append(completions, systemCompletion{pending: pending, err: darwinResolverError(pending.name, reply.errorCode)})
+				completions = append(completions, systemCompletion{queryId: queryId, pending: pending, err: darwinResolverError(pending.name, reply.errorCode)})
 			}
 		} else {
 			if reply.flags&mdnsResponderFlagAdd != 0 && len(reply.rdata) > 0 {
@@ -324,7 +331,7 @@ func (r *systemResolver) handleQueryReply(queryId uint64, reply mdnsResponderRep
 	}
 	r.queryAccess.Unlock()
 	for _, completion := range completions {
-		r.finish(completion.pending, completion.err)
+		r.finish(completion.queryId, completion.pending, completion.err)
 	}
 }
 
@@ -334,14 +341,14 @@ func (r *systemResolver) completeQueryError(queryId uint64, flags uint32, errorC
 	pending, loaded := r.queries[queryId]
 	if loaded {
 		delete(r.queries, queryId)
-		completions = append(completions, systemCompletion{pending: pending, err: darwinResolverError(pending.name, errorCode)})
+		completions = append(completions, systemCompletion{queryId: queryId, pending: pending, err: darwinResolverError(pending.name, errorCode)})
 	}
 	if flags&mdnsResponderFlagMoreComing == 0 {
 		completions = r.collectReadyLocked(completions)
 	}
 	r.queryAccess.Unlock()
 	for _, completion := range completions {
-		r.finish(completion.pending, completion.err)
+		r.finish(completion.queryId, completion.pending, completion.err)
 	}
 }
 
@@ -349,7 +356,7 @@ func (r *systemResolver) collectReadyLocked(completions []systemCompletion) []sy
 	for queryId, pending := range r.queries {
 		if pending.ready {
 			delete(r.queries, queryId)
-			completions = append(completions, systemCompletion{pending: pending})
+			completions = append(completions, systemCompletion{queryId: queryId, pending: pending})
 		}
 	}
 	return completions

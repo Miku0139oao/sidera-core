@@ -36,7 +36,9 @@ func newServerBatchIO(conn net.PacketConn) *serverBatchIO {
 func (b *serverBatchIO) newReadMsgs() []ipv4.Message {
 	msgs := make([]ipv4.Message, serverBatchSize)
 	for i := range msgs {
-		msgs[i].Buffers = [][]byte{make([]byte, 2048)}
+		// The MTU is configurable up to the largest UDP payload, and the client
+		// may use a larger one than this server.
+		msgs[i].Buffers = [][]byte{make([]byte, 65535)}
 	}
 	return msgs
 }

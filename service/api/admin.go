@@ -1226,6 +1226,11 @@ func (a *adminAPI) renewExpiredAccounts(now int64) error {
 	}
 	tags := make([]string, 0, len(previous))
 	for tag := range previous {
+		// An inbound that was removed from the configuration keeps its stored
+		// users, but has no runtime to update.
+		if runtimeInbound := a.runtimes[tag]; runtimeInbound == nil || runtimeInbound.Manager == nil {
+			continue
+		}
 		tags = append(tags, tag)
 	}
 	sort.Strings(tags)
@@ -1257,8 +1262,20 @@ func (a *adminAPI) renewExpiredAccounts(now int64) error {
 }
 
 func (a *adminAPI) reconcile() error {
-	// Traffic of connections closed from here on is queued until the mutation is
-	// unlocked, so it cannot be counted both as active and as stored usage.
+	toClose, err := a.reconcileUsers()
+	// Closing a connection records its traffic. Once the pending map is full that
+	// waits for the mutation, so it must not run while this goroutine holds it.
+	for _, identifier := range toClose {
+		if connection := a.traffic.Connection(identifier); connection != nil {
+			_ = connection.Close()
+		}
+	}
+	return err
+}
+
+// reconcileUsers applies the current limits and returns the connections that
+// are no longer allowed.
+func (a *adminAPI) reconcileUsers() ([]uuid.UUID, error) {
 	a.mutation.Lock()
 	defer a.unlockMutation()
 	a.flushPendingTrafficLocked()
@@ -1271,7 +1288,7 @@ func (a *adminAPI) reconcile() error {
 	// users alive.
 	applyErr := a.applyAllWithUsage(false, now, usage, accountUsage)
 	if a.traffic == nil {
-		return applyErr
+		return nil, applyErr
 	}
 	connections := a.traffic.Connections()
 	a.trafficAccess.Lock()
@@ -1295,12 +1312,7 @@ func (a *adminAPI) reconcile() error {
 		}
 	}
 	a.storeAccess.RUnlock()
-	for _, identifier := range toClose {
-		if connection := a.traffic.Connection(identifier); connection != nil {
-			_ = connection.Close()
-		}
-	}
-	return applyErr
+	return toClose, applyErr
 }
 
 func (a *adminAPI) userConnectionAllowedLocked(inboundTag string, userName string, userID string, sourceIP string, now int64, usage map[string]adminUsage) bool {

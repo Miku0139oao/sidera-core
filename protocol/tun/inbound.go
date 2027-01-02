@@ -60,12 +60,14 @@ type Inbound struct {
 	platformInterface           adapter.PlatformInterface
 	platformOptions             option.TunPlatformOptions
 	autoRedirect                tun.AutoRedirect
+	autoRedirectStarted         bool
 	routeRuleSet                []adapter.RuleSet
 	routeRuleSetCallback        []*list.Element[adapter.RuleSetUpdateCallback]
 	routeExcludeRuleSet         []adapter.RuleSet
 	routeExcludeRuleSetCallback []*list.Element[adapter.RuleSetUpdateCallback]
 	routeAddressSet             []*netipx.IPSet
 	routeExcludeAddressSet      []*netipx.IPSet
+	redirectAddressSets         atomic.Pointer[redirectAddressSets]
 	lifecycleAccess             sync.Mutex
 	routeSetAccess              sync.Mutex
 	resourceAccess              sync.RWMutex
@@ -296,7 +298,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			if options.NetNs == "" {
 				err = networkManager.RegisterAutoRedirectOutputMark(inbound.tunOptions.AutoRedirectOutputMark)
 				if err != nil {
-					return nil, E.Errors(err, inbound.autoRedirect.Close())
+					return nil, err
 				}
 			}
 		}
@@ -510,6 +512,7 @@ func (t *Inbound) Start(stage adapter.StartStage) error {
 		}
 		if t.autoRedirect != nil {
 			monitor.Start("initialize auto-redirect")
+			t.autoRedirectStarted = true
 			err := t.autoRedirect.Start()
 			monitor.Finish()
 			if err != nil {
@@ -544,6 +547,9 @@ func (t *Inbound) acquireRouteRuleSets() {
 	}
 	t.routeAddressSet = common.FlatMap(t.routeRuleSet, adapter.RuleSet.ExtractIPSet)
 	t.routeExcludeAddressSet = common.FlatMap(t.routeExcludeRuleSet, adapter.RuleSet.ExtractIPSet)
+	if t.autoRedirect != nil {
+		t.redirectAddressSets.Store(&redirectAddressSets{include: t.routeAddressSet, exclude: t.routeExcludeAddressSet})
+	}
 	for _, ruleSet := range t.routeRuleSet {
 		if len(ruleSet.ExtractIPSet()) == 0 {
 			t.logger.Warn("route_address_set: no destination IP CIDR rules found in rule-set: ", ruleSet.Name())
@@ -571,6 +577,7 @@ func (t *Inbound) releaseRouteRuleSets() {
 	t.routeExcludeRuleSetCallback = nil
 	t.routeAddressSet = nil
 	t.routeExcludeAddressSet = nil
+	t.redirectAddressSets.Store(nil)
 	t.routeSetsAcquired = false
 	t.routeSetAccess.Unlock()
 	for index, callback := range routeCallbacks {
@@ -587,34 +594,53 @@ func (t *Inbound) releaseRouteRuleSets() {
 	}
 }
 
+// redirectAddressSets is an immutable snapshot of the route address sets used
+// by auto-redirect. It is replaced as a whole when a rule-set is updated.
+type redirectAddressSets struct {
+	include []*netipx.IPSet
+	exclude []*netipx.IPSet
+}
+
+// bypass reports whether traffic to the address must not enter the TUN.
+func (s *redirectAddressSets) bypass(address netip.Addr) bool {
+	address = address.Unmap()
+	contains := func(ipSet *netipx.IPSet) bool {
+		return ipSet.Contains(address)
+	}
+	return len(s.include) > 0 && !slices.ContainsFunc(s.include, contains) || slices.ContainsFunc(s.exclude, contains)
+}
+
 // routeAddressSetPrefixes returns the current route address sets in the form
-// auto-redirect expects: it resolves them on demand instead of holding a
-// pointer to the slices, so a rule-set update is picked up by the next call.
+// auto-redirect expects. It must not take routeSetAccess: auto-redirect may
+// call it from UpdateRouteAddressSet.
 func (t *Inbound) routeAddressSetPrefixes() (include []netip.Prefix, exclude []netip.Prefix, err error) {
-	t.routeSetAccess.Lock()
-	defer t.routeSetAccess.Unlock()
-	if !t.routeSetsActive {
+	addressSets := t.redirectAddressSets.Load()
+	if addressSets == nil {
 		return nil, nil, nil
 	}
-	include = common.FlatMap(t.routeAddressSet, (*netipx.IPSet).Prefixes)
-	if len(t.routeAddressSet) > 0 && len(include) == 0 {
+	include = common.FlatMap(addressSets.include, (*netipx.IPSet).Prefixes)
+	if len(addressSets.include) > 0 && len(include) == 0 {
 		include = []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 32), netip.PrefixFrom(netip.IPv6Unspecified(), 128)}
 	}
-	exclude = common.FlatMap(t.routeExcludeAddressSet, (*netipx.IPSet).Prefixes)
+	exclude = common.FlatMap(addressSets.exclude, (*netipx.IPSet).Prefixes)
 	return include, exclude, nil
 }
 
 func (t *Inbound) updateRouteAddressSet(it adapter.RuleSet) {
 	t.routeSetAccess.Lock()
-	defer t.routeSetAccess.Unlock()
 	if !t.routeSetsActive || t.autoRedirect == nil {
+		t.routeSetAccess.Unlock()
 		return
 	}
-	t.routeAddressSet = common.FlatMap(t.routeRuleSet, adapter.RuleSet.ExtractIPSet)
-	t.routeExcludeAddressSet = common.FlatMap(t.routeExcludeRuleSet, adapter.RuleSet.ExtractIPSet)
-	t.autoRedirect.UpdateRouteAddressSet()
-	t.routeAddressSet = nil
-	t.routeExcludeAddressSet = nil
+	t.redirectAddressSets.Store(&redirectAddressSets{
+		include: common.FlatMap(t.routeRuleSet, adapter.RuleSet.ExtractIPSet),
+		exclude: common.FlatMap(t.routeExcludeRuleSet, adapter.RuleSet.ExtractIPSet),
+	})
+	t.routeSetAccess.Unlock()
+	err := t.autoRedirect.UpdateRouteAddressSet()
+	if err != nil {
+		t.logger.Error("update route address set: ", err)
+	}
 }
 
 func (t *Inbound) InterfaceUpdated() {
@@ -646,7 +672,13 @@ func (t *Inbound) closeLocked() error {
 		t.tunStack = nil
 		t.tunIf = nil
 		t.resourceAccess.Unlock()
-		t.closeErr = common.Close(tunStack, tunIf, t.autoRedirect)
+		t.closeErr = common.Close(tunStack, tunIf)
+		// Closing auto-redirect removes the firewall table by its fixed name. An
+		// inbound that was only validated must leave alone the table of a
+		// running instance.
+		if t.autoRedirectStarted {
+			t.closeErr = E.Errors(t.closeErr, t.autoRedirect.Close())
+		}
 	})
 	return t.closeErr
 }
@@ -717,6 +749,12 @@ func (t *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 type autoRedirectHandler Inbound
 
 func (t *autoRedirectHandler) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	// The firewall rules do not contain the route address sets, they have to be
+	// applied here.
+	addressSets := t.redirectAddressSets.Load()
+	if addressSets != nil && !slices.Contains(t.dnsHijackAddress, destination.Addr()) && addressSets.bypass(destination.Addr()) {
+		return tun.FlowVerdict{Action: tun.ActionBypass}
+	}
 	return (*Inbound)(t).JudgeFlow(network, source, destination, firstPacket)
 }
 

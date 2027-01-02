@@ -20,9 +20,6 @@ type systemStackDevice struct {
 func newSystemStackDevice(options DeviceOptions) (*systemStackDevice, error) {
 	stackOptions := options
 	stackOptions.System = false
-	if options.Name != "" {
-		stackOptions.ExcludeInterface = []string{options.Name}
-	}
 	stackDevice, err := newStackDevice(stackOptions)
 	if err != nil {
 		return nil, err

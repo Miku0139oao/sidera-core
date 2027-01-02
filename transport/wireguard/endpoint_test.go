@@ -347,3 +347,22 @@ func TestEndpointConcurrentCloseWithPauseAndBindUpdate(t *testing.T) {
 		}
 	}
 }
+
+func TestEndpointWakeKeepsDeviceDownWhileOtherPauseIsActive(t *testing.T) {
+	manager := &endpointTestPauseManager{}
+	testDevice := newEndpointTestDevice()
+	endpoint := &Endpoint{device: testDevice, pause: manager}
+	manager.DevicePause()
+	endpoint.updateNetworkPause(false)
+	manager.NetworkPause()
+	manager.DeviceWake()
+	endpoint.updateDevicePause(false)
+	if calls := testDevice.recordedCalls(); len(calls) != 0 {
+		t.Fatalf("expected the device to stay down, got calls %v", calls)
+	}
+	manager.NetworkWake()
+	endpoint.updateNetworkPause(false)
+	if calls := testDevice.recordedCalls(); !slices.Equal(calls, []string{"up"}) {
+		t.Fatalf("expected one Up call, got %v", calls)
+	}
+}

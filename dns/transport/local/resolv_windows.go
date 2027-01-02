@@ -80,7 +80,9 @@ func dnsReadConfig(ctx context.Context, _ string) *dnsConfig {
 	}
 	var myInterfaces []string
 	if networkManager := service.FromContext[adapter.NetworkManager](ctx); networkManager != nil {
-		myInterfaces = networkManager.InterfaceMonitor().MyInterfaces()
+		if interfaceMonitor := networkManager.InterfaceMonitor(); interfaceMonitor != nil {
+			myInterfaces = interfaceMonitor.MyInterfaces()
+		}
 	}
 	for _, address := range dnsAddresses {
 		if common.Contains(myInterfaces, address.ifName) {

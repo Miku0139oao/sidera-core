@@ -580,8 +580,11 @@ type quicLookHandshake struct {
 
 	initRaw [][]byte
 	hsRaw   [][]byte
-	crypto  map[uint64][]byte
-	largest int64
+	// Initial packets are protected with keys anyone on the path can derive.
+	// If some contradict each other, both the first and the last data received
+	// for an offset are tried, so one forged packet cannot break the handshake.
+	crypto     map[uint64][]byte
+	lateCrypto map[uint64][]byte
 }
 
 // startQuicLookHandshake builds the first flight and returns the state needed
@@ -622,7 +625,7 @@ func startQuicLookHandshake(psk []byte, serverName string, path *pathJoin, annou
 	return &quicLookHandshake{
 		psk: psk, dcid: dcid[:], hello: ch, hybrid: hi,
 		x25519Pub: hi.x25519.PublicKey().Bytes(), nextPN: 1,
-		server: secrets.server, crypto: make(map[uint64][]byte), largest: -1,
+		server: secrets.server, crypto: make(map[uint64][]byte), lateCrypto: make(map[uint64][]byte),
 	}, nil
 }
 
@@ -675,11 +678,11 @@ func (q *quicLookHandshake) receiveDatagram(d []byte) {
 	}
 }
 
-func (q *quicLookHandshake) cryptoStream() []byte {
+func joinCryptoStream(crypto map[uint64][]byte) []byte {
 	var out []byte
 	var off uint64
 	for {
-		c, ok := q.crypto[off]
+		c, ok := crypto[off]
 		if !ok || len(c) == 0 {
 			break
 		}
@@ -694,27 +697,42 @@ func (q *quicLookHandshake) cryptoStream() []byte {
 
 func (q *quicLookHandshake) consumeInitials() {
 	for _, raw := range q.initRaw {
-		payload, _, err := openQuicInitialPacket(&q.server, raw, &q.largest)
+		// The server only sends a few packets from number 0 on, so each one is
+		// decoded by itself: a forged number must not affect the others.
+		largest := int64(-1)
+		payload, _, err := openQuicInitialPacket(&q.server, raw, &largest)
 		if err != nil {
 			continue
 		}
 		for _, c := range parseQuicCryptoFrames(payload) {
-			if c.offset > quicHelloMax {
+			if c.offset > quicHelloMax || len(c.data) == 0 {
 				continue
 			}
 			if _, exists := q.crypto[c.offset]; !exists {
 				q.crypto[c.offset] = c.data
 			}
+			q.lateCrypto[c.offset] = c.data
 		}
 	}
 }
 
-// tryFinish 依序呼叫 consumeInitials、cryptoStream，取到 TLS 訊息後組出
+// tryFinish 依序呼叫 consumeInitials、joinCryptoStream，取到 TLS 訊息後組出
 // 候選 ServerHello，交給 parseLookServerHello 與 openServerReply；成功回傳
 // sessionKeys，資料不足時回傳 (nil, nil)。
 func (q *quicLookHandshake) tryFinish() (*sessionKeys, error) {
 	q.consumeInitials()
-	stream := q.cryptoStream()
+	stream := joinCryptoStream(q.crypto)
+	sess, err := q.finishWith(stream)
+	if sess != nil || err != nil {
+		return sess, err
+	}
+	if late := joinCryptoStream(q.lateCrypto); !bytes.Equal(late, stream) {
+		return q.finishWith(late)
+	}
+	return nil, nil
+}
+
+func (q *quicLookHandshake) finishWith(stream []byte) (*sessionKeys, error) {
 	if len(stream) < 4 || stream[0] != 2 {
 		return nil, nil
 	}
@@ -861,6 +879,9 @@ func lookQuicHandshakeCaps(ctx context.Context, conn net.Conn, psk []byte, serve
 				return nil, err
 			} else if sess != nil {
 				_ = conn.SetReadDeadline(time.Time{})
+				if err := state.hybrid.checkJoin(sess); err != nil {
+					return nil, err
+				}
 				return sess, nil
 			}
 		}

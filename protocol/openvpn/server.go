@@ -38,20 +38,21 @@ var (
 
 type ServerEndpoint struct {
 	endpointBase
-	ctx            context.Context
-	loopContext    context.Context
-	cancelLoop     context.CancelFunc
-	options        option.OpenVPNServerEndpointOptions
-	serverOptions  ovpn.ServerOptions
-	dnsRouter      adapter.DNSRouter
-	listener       *listener.Listener
-	server         atomic.Pointer[ovpn.Server]
-	device         ovpntransport.Device
-	userManager    *openVPNUserManager
-	runtimeAccess  sync.Mutex
-	localAddresses []netip.Prefix
-	started        atomic.Bool
-	readLoopDone   chan struct{}
+	ctx             context.Context
+	loopContext     context.Context
+	cancelLoop      context.CancelFunc
+	options         option.OpenVPNServerEndpointOptions
+	serverOptions   ovpn.ServerOptions
+	dnsRouter       adapter.DNSRouter
+	listener        *listener.Listener
+	server          atomic.Pointer[ovpn.Server]
+	device          ovpntransport.Device
+	userManager     *openVPNUserManager
+	runtimeAccess   sync.Mutex
+	localAddresses  []netip.Prefix
+	interfaceFinder *common.ExcludingInterfaceFinder
+	started         atomic.Bool
+	readLoopDone    chan struct{}
 }
 
 type udpEgressPacketConn struct {
@@ -105,6 +106,8 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if options.UDPTimeout != 0 {
 		udpTimeout = time.Duration(options.UDPTimeout)
 	}
+	interfaceFinder := common.NewExcludingInterfaceFinder(service.FromContext[adapter.NetworkManager](ctx).InterfaceFinder(), options.Name)
+	serverEndpoint.interfaceFinder = interfaceFinder
 	device, err := ovpntransport.NewDevice(ovpntransport.DeviceOptions{
 		Context:         ctx,
 		Logger:          logger,
@@ -115,7 +118,7 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		UDPMapping:      tun.NATMapping(options.UDPMapping),
 		UDPFiltering:    tun.NATFiltering(options.UDPFiltering),
 		UDPNATMax:       options.UDPNATMax,
-		InterfaceFinder: service.FromContext[adapter.NetworkManager](ctx).InterfaceFinder(),
+		InterfaceFinder: interfaceFinder,
 		Name:            options.Name,
 		MTU:             options.MTU,
 		Configuration: ovpntransport.Configuration{
@@ -281,7 +284,7 @@ func (s *ServerEndpoint) startRuntimeLocked(startDevice bool) error {
 					Logger:           s.logger,
 					Network:          M.NetworkFromNetAddr(N.NetworkUDP, listenAddress),
 					Control:          listenConfig.Control,
-					InterfaceFinder:  common.NewExcludingInterfaceFinder(networkManager.InterfaceFinder(), []string{s.options.Name}),
+					InterfaceFinder:  s.interfaceFinder,
 					InterfaceMonitor: networkManager.InterfaceMonitor(),
 					IsExempt: func() bool {
 						return networkManager.AutoRedirectOutputMark() != 0

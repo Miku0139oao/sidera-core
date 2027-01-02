@@ -56,6 +56,7 @@ type Server struct {
 
 	mode             string
 	modeList         []string
+	modeAccess       sync.RWMutex
 	modeUpdateAccess sync.Mutex
 	modeUpdateHooks  []*observable.Subscriber[struct{}]
 
@@ -168,7 +169,9 @@ func (s *Server) Start(stage adapter.StartStage) error {
 			if common.Any(s.modeList, func(it string) bool {
 				return strings.EqualFold(it, mode)
 			}) {
+				s.modeAccess.Lock()
 				s.mode = mode
+				s.modeAccess.Unlock()
 			}
 		}
 	case adapter.StartStateStarted:
@@ -209,6 +212,8 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) Mode() string {
+	s.modeAccess.RLock()
+	defer s.modeAccess.RUnlock()
 	return s.mode
 }
 
@@ -231,10 +236,13 @@ func (s *Server) SetMode(newMode string) {
 	if !common.Contains(s.modeList, newMode) {
 		return
 	}
+	s.modeAccess.Lock()
 	if newMode == s.mode {
+		s.modeAccess.Unlock()
 		return
 	}
 	s.mode = newMode
+	s.modeAccess.Unlock()
 	s.modeUpdateAccess.Lock()
 	for _, hook := range s.modeUpdateHooks {
 		hook.Emit(struct{}{})

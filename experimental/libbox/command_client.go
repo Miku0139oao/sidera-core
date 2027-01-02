@@ -1224,7 +1224,9 @@ func (c *CommandClient) StartTailscaleSSHSession(opts *TailscaleSSHOptions, hand
 					handler.OnExit(payload.Exit.ExitCode, payload.Exit.Signal, payload.Exit.ErrorMessage)
 				}
 			case *daemon.TailscaleSSHServerMessage_Error:
-				handler.OnError(payload.Error.Message)
+				return func() {
+					handler.OnError(payload.Error.Message)
+				}
 			}
 		}
 	})

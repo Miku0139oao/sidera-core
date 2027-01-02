@@ -53,25 +53,29 @@ func (c *CacheFile) LoadDNSCache(transportName string, qName string, qType uint1
 }
 
 func (c *CacheFile) SaveDNSCache(transportName string, qName string, qType uint16, rawMessage []byte, expireAt time.Time) error {
-	value := buf.Get(8 + len(rawMessage))
-	defer buf.Put(value)
+	return c.batch(func(tx *bbolt.Tx) error {
+		return c.saveDNSCacheTx(tx, transportName, qName, qType, rawMessage, expireAt)
+	})
+}
+
+func (c *CacheFile) saveDNSCacheTx(tx *bbolt.Tx, transportName string, qName string, qType uint16, rawMessage []byte, expireAt time.Time) error {
+	// bbolt keeps a reference to the value until the transaction ends.
+	value := make([]byte, 8+len(rawMessage))
 	binary.BigEndian.PutUint64(value[:8], uint64(expireAt.Unix()))
 	copy(value[8:], rawMessage)
-	return c.batch(func(tx *bbolt.Tx) error {
-		bucket, err := c.createBucket(tx, bucketDNSCache)
-		if err != nil {
-			return err
-		}
-		bucket, err = bucket.CreateBucketIfNotExists([]byte(transportName))
-		if err != nil {
-			return err
-		}
-		key := buf.Get(2 + len(qName))
-		binary.BigEndian.PutUint16(key, qType)
-		copy(key[2:], qName)
-		defer buf.Put(key)
-		return bucket.Put(key, value)
-	})
+	bucket, err := c.createBucket(tx, bucketDNSCache)
+	if err != nil {
+		return err
+	}
+	bucket, err = bucket.CreateBucketIfNotExists([]byte(transportName))
+	if err != nil {
+		return err
+	}
+	key := buf.Get(2 + len(qName))
+	binary.BigEndian.PutUint16(key, qType)
+	copy(key[2:], qName)
+	defer buf.Put(key)
+	return bucket.Put(key, value)
 }
 
 func (c *CacheFile) SaveDNSCacheAsync(transportName string, qName string, qType uint16, rawMessage []byte, expireAt time.Time, targetLogger logger.Logger) {

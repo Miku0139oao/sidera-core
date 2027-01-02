@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"os"
 	"sort"
@@ -120,10 +121,10 @@ func (c *Client) deliver(f streamFrame) {
 		c.notify()
 	case frameLimit:
 		if f.id == 0 {
-			if f.value > c.connMax {
+			if !c.connLimitSet || f.value > c.connMax {
 				c.connMax = f.value
+				c.connLimitSet = true
 			}
-			c.connLimitSet = true
 		} else if s != nil && (!s.limitSet || f.value > s.limit) {
 			s.limit, s.limitSet = f.value, true
 		}
@@ -415,18 +416,13 @@ func (s *stream) dropLocked(err error) {
 			s.c.retired = make(map[uint64]retiredStream)
 		}
 		if len(s.c.retired) >= 2*maxStreams {
-			var oldestID uint64
-			var oldest retiredStream
-			first := true
-			for id, rs := range s.c.retired {
-				if first || id < oldestID {
-					oldestID, oldest, first = id, rs, false
-				}
+			// No credit for what did not arrive: it would raise the limit of
+			// the connection for good.
+			oldestID := uint64(math.MaxUint64)
+			for id := range s.c.retired {
+				oldestID = min(oldestID, id)
 			}
 			delete(s.c.retired, oldestID)
-			if oldest.limit > oldest.highest {
-				s.c.credit(oldest.limit - oldest.highest)
-			}
 		}
 		s.c.retired[s.id] = retiredStream{highest: s.highest, limit: s.lastCredit + streamWindow}
 	}

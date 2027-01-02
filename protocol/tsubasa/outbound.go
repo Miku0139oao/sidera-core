@@ -81,6 +81,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	default:
 		return nil, E.New("invalid obfs_prefix: ", obfsPrefix)
 	}
+	options.UDPFragmentDefault = true
 	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
 	if err != nil {
 		return nil, err

@@ -412,8 +412,13 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 		}
 	}
 	if len(options.ClientCertificate) > 0 || len(options.ClientCertificatePath) > 0 || len(options.ClientCertificatePublicKeySHA256) > 0 {
-		if tlsConfig.ClientAuth == tls.NoClientCert {
+		switch tlsConfig.ClientAuth {
+		case tls.NoClientCert:
 			tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
+		case tls.RequestClientCert, tls.RequireAnyClientCert:
+			// These modes never verify the certificate, so the restriction
+			// would be ignored silently.
+			return nil, E.New("client_certificate, client_certificate_path and client_certificate_public_key_sha256 require client_authentication to be verify-if-given or require-and-verify")
 		}
 	}
 	if tlsConfig.ClientAuth == tls.VerifyClientCertIfGiven || tlsConfig.ClientAuth == tls.RequireAndVerifyClientCert {

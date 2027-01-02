@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"sync"
 
-	"github.com/Miku0139oao/sidera-core/common"
 	"github.com/sagernet/gvisor/pkg/buffer"
 	"github.com/sagernet/gvisor/pkg/tcpip"
 	"github.com/sagernet/gvisor/pkg/tcpip/header"
@@ -77,7 +76,7 @@ func newSystemStackDevice(options DeviceOptions) (*systemStackDevice, error) {
 			Mapping:         options.UDPMapping,
 			Filtering:       options.UDPFiltering,
 			MaxSize:         options.UDPNATMax,
-			InterfaceFinder: common.NewExcludingInterfaceFinder(options.InterfaceFinder, options.ExcludeInterface),
+			InterfaceFinder: options.InterfaceFinder,
 		})
 		ipStack.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
 		stackDevice.udpForwarder = udpForwarder

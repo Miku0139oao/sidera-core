@@ -37,15 +37,9 @@ func (s *usbProviderStream) send(ctx context.Context, message *USBServerMessage)
 
 func (s *StartedService) ProvideUSBDevices(server grpc.BidiStreamingServer[USBProviderMessage, USBServerMessage]) error {
 	ctx := server.Context()
-	err := s.waitForStarted(ctx)
+	instance, err := s.waitForStartedInstance(ctx)
 	if err != nil {
 		return err
-	}
-	s.serviceAccess.RLock()
-	instance := s.instance
-	s.serviceAccess.RUnlock()
-	if instance == nil {
-		return nil
 	}
 	serviceManager := service.FromContext[adapter.ServiceManager](instance.ctx)
 	if serviceManager == nil {
@@ -110,15 +104,9 @@ func (s *StartedService) SubscribeUSBIPServerStatus(
 	_ *emptypb.Empty,
 	server grpc.ServerStreamingServer[USBIPServerStatusUpdate],
 ) error {
-	err := s.waitForStarted(server.Context())
+	instance, err := s.waitForStartedInstance(server.Context())
 	if err != nil {
 		return err
-	}
-	s.serviceAccess.RLock()
-	instance := s.instance
-	s.serviceAccess.RUnlock()
-	if instance == nil {
-		return nil
 	}
 	serviceManager := service.FromContext[adapter.ServiceManager](instance.ctx)
 	if serviceManager == nil {

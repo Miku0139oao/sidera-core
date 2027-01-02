@@ -171,6 +171,9 @@ func lookTLSHandshakeCaps(ctx context.Context, conn net.Conn, psk []byte, server
 			}
 			if sess != nil {
 				_ = conn.SetReadDeadline(time.Time{})
+				if err := state.hybrid.checkJoin(sess); err != nil {
+					return nil, nil, err
+				}
 				look, err := newLookTLSState(psk, sess.id)
 				if err != nil {
 					return nil, nil, err
