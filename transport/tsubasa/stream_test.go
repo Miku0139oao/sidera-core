@@ -201,7 +201,7 @@ func TestMaintenanceReportsSettledAtDeadline(t *testing.T) {
 		t.Fatal("no report at reorder deadline")
 	}
 	// 之后没有新包到达：同一份报告按 reportGap 再重发两次，丢一份也有兜底。
-	for i := 0; i < settleRepeats; i++ {
+	for i := range settleRepeats {
 		select {
 		case p := <-c.out:
 			check(p)

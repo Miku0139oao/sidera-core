@@ -346,8 +346,8 @@ func TestReceiverRepairBudgetWithOlderStripes(t *testing.T) {
 	var r receiver
 	now := time.Unix(1700000000, 0)
 	pn := uint64(10000)
-	for i := uint64(0); i < 700; i++ {
-		for seed := uint32(0); seed < 2; seed++ {
+	for i := range uint64(700) {
+		for seed := range uint32(2) {
 			r.accept(0, pn, pn-1, []streamFrame{bulkRepair(3000-i, seed, bulkSymbol)}, nil, now, func(streamFrame) {})
 			if !r.got(pn) {
 				t.Fatalf("repair for the oldest stripe %d refused", 3000-i)
@@ -451,7 +451,7 @@ func TestReceiverRepairAccountingRandom(t *testing.T) {
 	deliver := func(streamFrame) {}
 	floor := uint64(1)
 	completed := false
-	for i := uint64(0); i < 3000; i++ {
+	for i := range uint64(3000) {
 		first := floor + 8*uint64(rng.Intn(900))
 		carrier := 100000 + i
 		switch n := rng.Intn(100); {
@@ -556,7 +556,7 @@ func TestReceiverAcceptsRepairBeyondSpan(t *testing.T) {
 
 func TestReceiverStripeLimitDropsNewest(t *testing.T) {
 	r := receiver{floor: 1, next: 1}
-	for i := 0; i < receiveStripes; i++ {
+	for i := range receiveStripes {
 		r.stripes = append(r.stripes, &receiveStripe{stripeSummary: stripeSummary{first: uint64(2 + i)}})
 	}
 	// 满员时只接收已有条带，任何新条带（包括更靠前的）都按丢包处理，避免突破上限。
@@ -625,7 +625,7 @@ func TestReceiverRetriesDependentRepairs(t *testing.T) {
 	coeffs := func(seed uint32, n int) []byte {
 		out := make([]byte, n)
 		state := streamCoefficients(uint64(seed) + 1)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			if i > 0 && i%8 == 0 {
 				state = streamCoefficients(uint64(seed) + uint64(i/8) + 1)
 			}
@@ -661,7 +661,7 @@ func TestReceiverRetriesDependentRepairs(t *testing.T) {
 			for j := col; j < 4; j++ {
 				m[r][j] = fecMul[m[r][j]][inv]
 			}
-			for i := 0; i < len(m); i++ {
+			for i := range m {
 				if i == r || m[i][col] == 0 {
 					continue
 				}
