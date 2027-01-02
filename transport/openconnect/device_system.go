@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
+	"github.com/Miku0139oao/sidera-core/common"
 	"github.com/Miku0139oao/sidera-core/common/dialer"
 	"github.com/Miku0139oao/sidera-core/option"
 	"github.com/Miku0139oao/sidera-core/transport/device"
@@ -38,8 +39,6 @@ type systemDevice struct {
 	inet4Address  netip.Addr
 	inet6Address  netip.Addr
 	closed        bool
-
-	onInterfaceOpened func(name string)
 }
 
 func newSystemDevice(options DeviceOptions) *systemDevice {
@@ -72,9 +71,7 @@ func (d *systemDevice) startLocked() error {
 	if err != nil {
 		return err
 	}
-	if d.onInterfaceOpened != nil {
-		d.onInterfaceOpened(tunOptions.Name)
-	}
+	common.ExcludeInterface(d.options.InterfaceFinder, tunOptions.Name)
 	interfaceDialer, err := dialer.NewDefault(d.options.Context, option.DialerOptions{
 		AbstractDialerOptions: option.AbstractDialerOptions{
 			BindInterface: tunOptions.Name,

@@ -59,10 +59,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			return common.Error(tls.ClientHandshake(ctx, conn, tlsConfig))
 		}
 	case 3:
-		if idConfig, loaded := tlsConfig.(tls.WithSessionIDGenerator); loaded {
+		if _, loaded := tlsConfig.(tls.WithSessionIDGenerator); loaded {
 			tlsHandshakeFunc = func(ctx context.Context, conn net.Conn, sessionIDGenerator shadowtls.TLSSessionIDGeneratorFunc) error {
-				idConfig.SetSessionIDGenerator(sessionIDGenerator)
-				return common.Error(tls.ClientHandshake(ctx, conn, tlsConfig))
+				// The generator is stored in the config, which concurrent
+				// handshakes would otherwise share.
+				handshakeConfig := tlsConfig.Clone()
+				handshakeConfig.(tls.WithSessionIDGenerator).SetSessionIDGenerator(sessionIDGenerator)
+				return common.Error(tls.ClientHandshake(ctx, conn, handshakeConfig))
 			}
 		} else {
 			stdTLSConfig, err := tlsConfig.STDConfig()

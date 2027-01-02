@@ -18,7 +18,7 @@ func interfaceNames(interfaces []control.Interface) []string {
 func TestExcludingInterfaceFinderNotifiesOnExclusionChange(t *testing.T) {
 	source := control.NewDefaultInterfaceFinder()
 	source.UpdateInterfaces([]control.Interface{{Index: 1, Name: "eth0"}, {Index: 2, Name: "wg0"}})
-	finder := NewExcludingInterfaceFinder(source)
+	finder := NewExcludingInterfaceFinder(source, "")
 	if names := interfaceNames(finder.Interfaces()); !slices.Equal(names, []string{"eth0", "wg0"}) {
 		t.Fatalf("interfaces before exclusion = %v", names)
 	}
@@ -27,7 +27,7 @@ func TestExcludingInterfaceFinderNotifiesOnExclusionChange(t *testing.T) {
 		notified = append(notified, interfaceNames(interfaces))
 	})
 
-	finder.SetExcluded("wg0")
+	ExcludeInterface(finder, "wg0")
 	if len(notified) != 1 || !slices.Equal(notified[0], []string{"eth0"}) {
 		t.Fatalf("notifications after exclusion = %v", notified)
 	}

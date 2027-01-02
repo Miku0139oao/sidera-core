@@ -44,17 +44,19 @@ func (c *CacheFile) FakeIPMetadata() *adapter.FakeIPMetadata {
 }
 
 func (c *CacheFile) FakeIPSaveMetadata(metadata *adapter.FakeIPMetadata) error {
-	return c.batch(func(tx *bbolt.Tx) error {
-		bucket, err := tx.CreateBucketIfNotExists(bucketFakeIP)
-		if err != nil {
-			return err
-		}
-		metadataBinary, err := metadata.MarshalBinary()
-		if err != nil {
-			return err
-		}
-		return bucket.Put(keyMetadata, metadataBinary)
-	})
+	return c.batch(func(tx *bbolt.Tx) error { return saveFakeIPMetadataTx(tx, metadata) })
+}
+
+func saveFakeIPMetadataTx(tx *bbolt.Tx, metadata *adapter.FakeIPMetadata) error {
+	bucket, err := tx.CreateBucketIfNotExists(bucketFakeIP)
+	if err != nil {
+		return err
+	}
+	metadataBinary, err := metadata.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	return bucket.Put(keyMetadata, metadataBinary)
 }
 
 func (c *CacheFile) FakeIPSaveMetadataAsync(metadata *adapter.FakeIPMetadata) {
@@ -92,32 +94,34 @@ func (c *CacheFile) FakeIPSaveMetadataAsync(metadata *adapter.FakeIPMetadata) {
 }
 
 func (c *CacheFile) FakeIPStore(address netip.Addr, domain string) error {
-	return c.batch(func(tx *bbolt.Tx) error {
-		bucket, err := tx.CreateBucketIfNotExists(bucketFakeIP)
+	return c.batch(func(tx *bbolt.Tx) error { return storeFakeIPTx(tx, address, domain) })
+}
+
+func storeFakeIPTx(tx *bbolt.Tx, address netip.Addr, domain string) error {
+	bucket, err := tx.CreateBucketIfNotExists(bucketFakeIP)
+	if err != nil {
+		return err
+	}
+	oldDomain := bucket.Get(address.AsSlice())
+	err = bucket.Put(address.AsSlice(), []byte(domain))
+	if err != nil {
+		return err
+	}
+	if address.Is4() {
+		bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain4)
+	} else {
+		bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain6)
+	}
+	if err != nil {
+		return err
+	}
+	if oldDomain != nil && bytes.Equal(bucket.Get(oldDomain), address.AsSlice()) {
+		err = bucket.Delete(oldDomain)
 		if err != nil {
 			return err
 		}
-		oldDomain := bucket.Get(address.AsSlice())
-		err = bucket.Put(address.AsSlice(), []byte(domain))
-		if err != nil {
-			return err
-		}
-		if address.Is4() {
-			bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain4)
-		} else {
-			bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain6)
-		}
-		if err != nil {
-			return err
-		}
-		if oldDomain != nil && bytes.Equal(bucket.Get(oldDomain), address.AsSlice()) {
-			err = bucket.Delete(oldDomain)
-			if err != nil {
-				return err
-			}
-		}
-		return bucket.Put([]byte(domain), address.AsSlice())
-	})
+	}
+	return bucket.Put([]byte(domain), address.AsSlice())
 }
 
 func (c *CacheFile) FakeIPStoreAsync(address netip.Addr, domain string, targetLogger logger.Logger) {

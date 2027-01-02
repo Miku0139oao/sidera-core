@@ -128,6 +128,7 @@ type Endpoint struct {
 	systemInterfaceMTU      uint32
 	keyAuth                 bool
 	serverStarted           bool
+	hooksInstalled          bool
 	started                 atomic.Bool
 	systemTun               tun.Tun
 	systemDialer            *dialer.DefaultDialer
@@ -279,6 +280,7 @@ func (t *Endpoint) start() error {
 			return err
 		}
 	}
+	t.hooksInstalled = true
 	if t.network.InterfaceMonitor() != nil {
 		interfaceFinder := t.network.InterfaceFinder()
 		netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
@@ -713,9 +715,14 @@ func (t *Endpoint) Close() error {
 		t.network.InterfaceFinder().UnregisterInterfaceUpdateCallback(t.interfaceUpdateCallback)
 		t.interfaceUpdateCallback = nil
 	}
-	netmon.RegisterInterfaceGetter(nil)
-	netns.SetControlFunc(nil)
-	netns.SetListenPacketFunc(nil)
+	// The hooks are process-global: an endpoint that was never started must not
+	// clear those of a running one.
+	if t.hooksInstalled {
+		netmon.RegisterInterfaceGetter(nil)
+		netns.SetControlFunc(nil)
+		netns.SetListenPacketFunc(nil)
+		t.hooksInstalled = false
+	}
 	if t.fallbackTCPCloser != nil {
 		t.fallbackTCPCloser()
 		t.fallbackTCPCloser = nil

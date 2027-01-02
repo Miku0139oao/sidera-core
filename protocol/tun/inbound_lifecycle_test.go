@@ -108,6 +108,7 @@ func TestTUNCloseBalancesRuleSetRefsAndCallbacks(t *testing.T) {
 	inbound := &Inbound{
 		logger:              log.NewNOPFactory().NewLogger("tun-test"),
 		autoRedirect:        autoRedirect,
+		autoRedirectStarted: true,
 		routeRuleSet:        []adapter.RuleSet{routeSet},
 		routeExcludeRuleSet: []adapter.RuleSet{excludeSet},
 	}
@@ -157,4 +158,14 @@ func TestTUNStackFailureClosesInterfaceAndBalancesRefs(t *testing.T) {
 	require.Zero(t, ruleSet.refs.Load())
 	require.NoError(t, inbound.Close())
 	require.Equal(t, int32(1), fakeInterface.closed.Load())
+}
+
+func TestTUNCloseBeforeStartKeepsAutoRedirect(t *testing.T) {
+	autoRedirect := new(tunLifecycleAutoRedirect)
+	inbound := &Inbound{
+		logger:       log.NewNOPFactory().NewLogger("tun-test"),
+		autoRedirect: autoRedirect,
+	}
+	require.NoError(t, inbound.Close())
+	require.Zero(t, autoRedirect.closed.Load(), "validation would delete the firewall table of a running instance")
 }

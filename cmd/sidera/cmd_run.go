@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Miku0139oao/sidera-core"
+	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/config"
 	C "github.com/Miku0139oao/sidera-core/constant"
 	"github.com/Miku0139oao/sidera-core/log"
@@ -305,6 +306,10 @@ type reloadOutcome struct {
 	terminated bool
 }
 
+// reloadInstance replaces a running service. Errors of closing the previous
+// service are only reported: it is gone by then, and not starting another one
+// would turn a valid reload into an outage. The exception is a teardown that is
+// still in progress, as its resources may not be released yet.
 func reloadInstance(
 	terminationContext context.Context,
 	instance *box.Box,
@@ -314,9 +319,28 @@ func reloadInstance(
 	runtimePath string,
 	operations reloadOperations,
 ) (reloadOutcome, error) {
-	if err := operations.close(instance, cancel); err != nil {
-		return reloadOutcome{}, E.Cause(err, "close previous service during reload")
+	closeErr := operations.close(instance, cancel)
+	if closeErr != nil {
+		closeErr = E.Cause(closeErr, "close previous service during reload")
+		if errors.Is(closeErr, adapter.ErrLifecycleBusy) {
+			return reloadOutcome{}, closeErr
+		}
 	}
+	outcome, err := replaceClosedInstance(terminationContext, options, candidate, runtimePath, operations)
+	if err != nil {
+		return outcome, errors.Join(closeErr, err)
+	}
+	outcome.warning = errors.Join(closeErr, outcome.warning)
+	return outcome, nil
+}
+
+func replaceClosedInstance(
+	terminationContext context.Context,
+	options option.Options,
+	candidate option.Options,
+	runtimePath string,
+	operations reloadOperations,
+) (reloadOutcome, error) {
 	if terminationContext.Err() != nil {
 		return reloadOutcome{terminated: true}, nil
 	}
@@ -466,6 +490,9 @@ func run() error {
 			return reloadErr
 		}
 		if outcome.terminated {
+			if outcome.warning != nil {
+				log.Error(outcome.warning)
+			}
 			return nil
 		}
 		instance = outcome.instance

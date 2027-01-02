@@ -160,7 +160,13 @@ func (t *http3FallbackTransport) roundTripHTTP3(request *http.Request) (*http.Re
 		return response, nil
 	}
 	if !errors.Is(err, http3.ErrNoCachedConn) {
+		if request.Context().Err() != nil {
+			return nil, err
+		}
 		t.markH3Broken(authority)
+		if !requestReplayable(request) {
+			return nil, err
+		}
 		return t.h2FallbackRoundTrip(cloneRequestForRetry(request))
 	}
 	if !requestReplayable(request) {
@@ -169,7 +175,9 @@ func (t *http3FallbackTransport) roundTripHTTP3(request *http.Request) (*http.Re
 			t.clearH3Broken(authority)
 			return response, nil
 		}
-		t.markH3Broken(authority)
+		if request.Context().Err() == nil {
+			t.markH3Broken(authority)
+		}
 		return nil, err
 	}
 	return t.roundTripHTTP3Race(request, authority)
@@ -242,6 +250,10 @@ func (t *http3FallbackTransport) roundTripHTTP3Race(request *http.Request, autho
 				finish(winner)
 				raceResult.response.Body = &cancelOnCloseBody{ReadCloser: raceResult.response.Body, cancel: cancels[winner]}
 				return raceResult.response, nil
+			}
+			if request.Context().Err() != nil {
+				finish(-1)
+				return nil, raceResult.err
 			}
 			if raceResult.h3 {
 				t.markH3Broken(authority)

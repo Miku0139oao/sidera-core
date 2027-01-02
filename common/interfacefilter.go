@@ -23,17 +23,27 @@ var errInterfaceExcluded = E.New("network interface is excluded")
 // The name of a system interface is only known once it has been opened, which
 // happens after the NAT is created, so the exclusion can be changed at runtime.
 type ExcludingInterfaceFinder struct {
-	finder       control.InterfaceFinder
-	exclude      atomic.Pointer[[]string]
-	notifyAccess sync.Mutex
-	callbacks    map[*list.Element[control.InterfaceUpdateCallback]]control.InterfaceUpdateCallback
+	finder  control.InterfaceFinder
+	exclude atomic.Pointer[[]string]
+	// notifyAccess is held while callbacks run. Users register and unregister
+	// with their own lock held, which their callback also takes, so that must
+	// only need callbackAccess.
+	notifyAccess   sync.Mutex
+	callbackAccess sync.Mutex
+	callbacks      map[*list.Element[control.InterfaceUpdateCallback]]control.InterfaceUpdateCallback
 }
 
-func NewExcludingInterfaceFinder(finder control.InterfaceFinder) *ExcludingInterfaceFinder {
-	return &ExcludingInterfaceFinder{
+// NewExcludingInterfaceFinder creates a finder that excludes the configured name
+// of a tunnel, which is empty if it is assigned when the interface is opened.
+func NewExcludingInterfaceFinder(finder control.InterfaceFinder, name string) *ExcludingInterfaceFinder {
+	excludingFinder := &ExcludingInterfaceFinder{
 		finder:    finder,
 		callbacks: make(map[*list.Element[control.InterfaceUpdateCallback]]control.InterfaceUpdateCallback),
 	}
+	if name != "" {
+		excludingFinder.exclude.Store(&[]string{name})
+	}
+	return excludingFinder
 }
 
 // SetExcluded replaces the excluded interface names and hands the newly
@@ -43,9 +53,22 @@ func (f *ExcludingInterfaceFinder) SetExcluded(names ...string) {
 	f.notifyAccess.Lock()
 	defer f.notifyAccess.Unlock()
 	f.exclude.Store(&names)
-	interfaces := f.Interfaces()
+	f.callbackAccess.Lock()
+	callbacks := make([]control.InterfaceUpdateCallback, 0, len(f.callbacks))
 	for _, callback := range f.callbacks {
+		callbacks = append(callbacks, callback)
+	}
+	f.callbackAccess.Unlock()
+	interfaces := f.Interfaces()
+	for _, callback := range callbacks {
 		callback(interfaces)
+	}
+}
+
+// ExcludeInterface excludes an opened tunnel interface if the finder supports it.
+func ExcludeInterface(finder control.InterfaceFinder, name string) {
+	if excludingFinder, isExcluding := finder.(*ExcludingInterfaceFinder); isExcluding {
+		excludingFinder.SetExcluded(name)
 	}
 }
 
@@ -113,15 +136,15 @@ func (f *ExcludingInterfaceFinder) RegisterInterfaceUpdateCallback(callback cont
 		defer f.notifyAccess.Unlock()
 		callback(f.filtered(interfaces))
 	})
-	f.notifyAccess.Lock()
-	defer f.notifyAccess.Unlock()
+	f.callbackAccess.Lock()
+	defer f.callbackAccess.Unlock()
 	f.callbacks[element] = callback
 	return element
 }
 
 func (f *ExcludingInterfaceFinder) UnregisterInterfaceUpdateCallback(element *list.Element[control.InterfaceUpdateCallback]) {
 	f.finder.UnregisterInterfaceUpdateCallback(element)
-	f.notifyAccess.Lock()
-	defer f.notifyAccess.Unlock()
+	f.callbackAccess.Lock()
+	defer f.callbackAccess.Unlock()
 	delete(f.callbacks, element)
 }

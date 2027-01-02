@@ -2,6 +2,7 @@ package v2raygrpc
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"time"
@@ -23,10 +24,13 @@ import (
 
 var _ adapter.V2RayClientTransport = (*Client)(nil)
 
+var errAttemptSuperseded = errors.New("connection attempt superseded by a reset")
+
 type clientDialAttempt struct {
-	done chan struct{}
-	conn *grpc.ClientConn
-	err  error
+	cancel context.CancelFunc
+	done   chan struct{}
+	conn   *grpc.ClientConn
+	err    error
 }
 
 type Client struct {
@@ -86,18 +90,22 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 }
 
 func (c *Client) startConnectLocked() *clientDialAttempt {
-	attempt := &clientDialAttempt{done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(c.ctx)
+	attempt := &clientDialAttempt{cancel: cancel, done: make(chan struct{})}
 	c.attempt = attempt
 	go func() {
+		defer cancel()
 		//nolint:staticcheck
-		conn, err := grpc.DialContext(c.ctx, c.serverAddr, c.dialOptions...)
+		conn, err := grpc.DialContext(ctx, c.serverAddr, c.dialOptions...)
 		c.stateAccess.Lock()
-		if c.closed || c.attempt != attempt {
+		if c.closed {
 			if err == nil {
 				attempt.err = net.ErrClosed
 			} else {
 				attempt.err = err
 			}
+		} else if c.attempt != attempt {
+			attempt.err = errAttemptSuperseded
 		} else {
 			attempt.conn = conn
 			attempt.err = err
@@ -141,6 +149,9 @@ func (c *Client) connect(ctx context.Context) (*grpc.ClientConn, error) {
 
 		select {
 		case <-attempt.done:
+			if errors.Is(attempt.err, errAttemptSuperseded) {
+				continue
+			}
 			if attempt.err != nil {
 				return nil, attempt.err
 			}
@@ -185,6 +196,23 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		return nil, context.Cause(ctx)
 	}
 	return NewGRPCConn(stream, cancel), nil
+}
+
+// Reset drops the current connection, such as after a network change. Unlike
+// Close, later dials establish a new one.
+func (c *Client) Reset() {
+	c.stateAccess.Lock()
+	conn := c.conn
+	attempt := c.attempt
+	c.conn = nil
+	c.attempt = nil
+	c.stateAccess.Unlock()
+	if attempt != nil {
+		attempt.cancel()
+	}
+	if conn != nil {
+		_ = conn.Close()
+	}
 }
 
 func (c *Client) Close() error {

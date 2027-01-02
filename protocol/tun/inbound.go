@@ -60,6 +60,7 @@ type Inbound struct {
 	platformInterface           adapter.PlatformInterface
 	platformOptions             option.TunPlatformOptions
 	autoRedirect                tun.AutoRedirect
+	autoRedirectStarted         bool
 	routeRuleSet                []adapter.RuleSet
 	routeRuleSetCallback        []*list.Element[adapter.RuleSetUpdateCallback]
 	routeExcludeRuleSet         []adapter.RuleSet
@@ -296,7 +297,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			if options.NetNs == "" {
 				err = networkManager.RegisterAutoRedirectOutputMark(inbound.tunOptions.AutoRedirectOutputMark)
 				if err != nil {
-					return nil, E.Errors(err, inbound.autoRedirect.Close())
+					return nil, err
 				}
 			}
 		}
@@ -510,6 +511,7 @@ func (t *Inbound) Start(stage adapter.StartStage) error {
 		}
 		if t.autoRedirect != nil {
 			monitor.Start("initialize auto-redirect")
+			t.autoRedirectStarted = true
 			err := t.autoRedirect.Start()
 			monitor.Finish()
 			if err != nil {
@@ -646,7 +648,13 @@ func (t *Inbound) closeLocked() error {
 		t.tunStack = nil
 		t.tunIf = nil
 		t.resourceAccess.Unlock()
-		t.closeErr = common.Close(tunStack, tunIf, t.autoRedirect)
+		t.closeErr = common.Close(tunStack, tunIf)
+		// Closing auto-redirect removes the firewall table by its fixed name. An
+		// inbound that was only validated must leave alone the table of a
+		// running instance.
+		if t.autoRedirectStarted {
+			t.closeErr = E.Errors(t.closeErr, t.autoRedirect.Close())
+		}
 	})
 	return t.closeErr
 }

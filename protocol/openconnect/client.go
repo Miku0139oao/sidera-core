@@ -14,6 +14,7 @@ import (
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/adapter/endpoint"
+	interfaceFilter "github.com/Miku0139oao/sidera-core/common"
 	"github.com/Miku0139oao/sidera-core/common/dialer"
 	C "github.com/Miku0139oao/sidera-core/constant"
 	"github.com/Miku0139oao/sidera-core/log"
@@ -151,7 +152,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		UDPMapping:      tun.NATMapping(options.UDPMapping),
 		UDPFiltering:    tun.NATFiltering(options.UDPFiltering),
 		UDPNATMax:       options.UDPNATMax,
-		InterfaceFinder: networkManager.InterfaceFinder(),
+		InterfaceFinder: interfaceFilter.NewExcludingInterfaceFinder(networkManager.InterfaceFinder(), options.Name),
 		Name:            options.Name,
 		MTU:             openconnecttransport.DefaultMTU,
 		Configuration: openconnecttransport.Configuration{

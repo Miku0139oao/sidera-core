@@ -323,6 +323,7 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 	}
 	h.serviceAccess.RLock()
 	service := h.service
+	sessionCtx = context.WithValue(sessionCtx, sessionUsersKey{}, h.users)
 	h.serviceAccess.RUnlock()
 	err := service.NewConnection(sessionCtx, conn, metadata.Source, onClose)
 	if err != nil {
@@ -400,10 +401,26 @@ func anyTLSGoroutineID() uint64 {
 	return id
 }
 
-func (h *Inbound) hasUser(name string) bool {
+// sessionUsersKey carries the users a session was authenticated against.
+type sessionUsersKey struct{}
+
+// sessionUserValid reports whether the user exists with the same password the
+// session authenticated with.
+func (h *Inbound) sessionUserValid(ctx context.Context, name string) bool {
 	h.serviceAccess.RLock()
-	defer h.serviceAccess.RUnlock()
-	return slices.ContainsFunc(h.users, func(user adapter.ManagedUser) bool { return user.Name == name })
+	users := h.users
+	h.serviceAccess.RUnlock()
+	byName := func(user adapter.ManagedUser) bool { return user.Name == name }
+	current := slices.IndexFunc(users, byName)
+	if current == -1 {
+		return false
+	}
+	sessionUsers, loaded := ctx.Value(sessionUsersKey{}).([]adapter.ManagedUser)
+	if !loaded {
+		return true
+	}
+	authenticated := slices.IndexFunc(sessionUsers, byName)
+	return authenticated != -1 && sessionUsers[authenticated].Password == users[current].Password
 }
 
 type inboundHandler Inbound
@@ -432,8 +449,8 @@ func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, sou
 	metadata.Destination = destination.Unwrap()
 	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
 		// Sessions outlive user updates, as they keep the service they started with.
-		if !inbound.hasUser(userName) {
-			h.logger.ErrorContext(ctx, "process connection from ", source, ": user no longer exists")
+		if !inbound.sessionUserValid(ctx, userName) {
+			h.logger.ErrorContext(ctx, "process connection from ", source, ": user no longer exists or changed its password")
 			N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 			return
 		}

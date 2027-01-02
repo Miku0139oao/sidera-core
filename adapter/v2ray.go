@@ -22,3 +22,13 @@ type V2RayClientTransport interface {
 	DialContext(ctx context.Context) (net.Conn, error)
 	Close() error
 }
+
+// ResetV2RayClientTransport drops the connections of a transport which will be
+// used again. Transports that cannot be used after Close implement Reset.
+func ResetV2RayClientTransport(transport V2RayClientTransport) {
+	if resettable, isResettable := transport.(interface{ Reset() }); isResettable {
+		resettable.Reset()
+		return
+	}
+	_ = transport.Close()
+}

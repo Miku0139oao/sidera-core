@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
+	interfaceFilter "github.com/Miku0139oao/sidera-core/common"
 	transportDevice "github.com/Miku0139oao/sidera-core/transport/device"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
@@ -31,8 +32,6 @@ type systemDevice struct {
 	closeOnce    sync.Once
 	inet4Address netip.Addr
 	inet6Address netip.Addr
-
-	onInterfaceOpened func(name string)
 }
 
 func newSystemDevice(options DeviceOptions) (*systemDevice, error) {
@@ -109,9 +108,7 @@ func (w *systemDevice) Start() error {
 	if err != nil {
 		return err
 	}
-	if w.onInterfaceOpened != nil {
-		w.onInterfaceOpened(tunOptions.Name)
-	}
+	interfaceFilter.ExcludeInterface(w.options.InterfaceFinder, tunOptions.Name)
 	err = tunInterface.Start()
 	if err != nil {
 		tunInterface.Close()

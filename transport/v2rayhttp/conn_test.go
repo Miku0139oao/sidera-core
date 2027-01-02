@@ -104,7 +104,7 @@ func TestLateHTTPConnReadWrapsSetupError(t *testing.T) {
 }
 
 func TestHTTP2WrapperClosedWriteBufferReleasesOwnership(t *testing.T) {
-	wrapper := NewHTTP2Wrapper(NewHTTPConn(bytes.NewReader(nil), io.Discard))
+	wrapper := NewHTTP2Wrapper(NewHTTPConn(bytes.NewReader(nil), io.Discard), nil)
 	wrapper.CloseWrapper()
 	buffer := buf.NewSize(7)
 	buffer.Extend(7)
@@ -159,7 +159,7 @@ func newHTTPBlockingWriteConn() *httpBlockingWriteConn {
 
 func TestHTTP2WrapperCloseWaitsForInflightWrite(t *testing.T) {
 	rawConn := newHTTPBlockingWriteConn()
-	wrapper := NewHTTP2Wrapper(rawConn)
+	wrapper := NewHTTP2Wrapper(rawConn, nil)
 	writeDone := make(chan error, 1)
 	go func() {
 		_, err := wrapper.Write([]byte("payload"))
@@ -199,7 +199,7 @@ func TestHTTP2WrapperCloseWaitsForInflightWrite(t *testing.T) {
 
 func TestHTTP2WrapperCloseReleasesBlockedWrite(t *testing.T) {
 	rawConn := newHTTPBlockingWriteConn()
-	wrapper := NewHTTP2Wrapper(rawConn)
+	wrapper := NewHTTP2Wrapper(rawConn, nil)
 	writeDone := make(chan error, 1)
 	go func() {
 		_, err := wrapper.Write([]byte("payload"))

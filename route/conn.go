@@ -103,9 +103,12 @@ func (m *ConnectionManager) Close() error {
 		closers = append(closers, relay.closers...)
 	}
 	m.access.Unlock()
+	// Closing may wait for a stalled peer, so the delays must not add up.
+	var closeGroup sync.WaitGroup
 	for _, closer := range closers {
-		common.Close(closer)
+		closeGroup.Go(func() { common.Close(closer) })
 	}
+	closeGroup.Wait()
 	m.operationGroup.Wait()
 	m.relayGroup.Wait()
 	return nil

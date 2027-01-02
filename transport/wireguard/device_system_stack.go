@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"sync"
 
-	"github.com/Miku0139oao/sidera-core/common"
 	"github.com/sagernet/gvisor/pkg/buffer"
 	"github.com/sagernet/gvisor/pkg/tcpip"
 	"github.com/sagernet/gvisor/pkg/tcpip/header"
@@ -37,12 +36,6 @@ func newSystemStackDevice(options DeviceOptions) (*systemStackDevice, error) {
 	system, err := newSystemDevice(options)
 	if err != nil {
 		return nil, err
-	}
-	if options.InterfaceFinder != nil {
-		// The UDP NAT must not send tunnel traffic out of this tunnel.
-		excludingFinder := common.NewExcludingInterfaceFinder(options.InterfaceFinder)
-		options.InterfaceFinder = excludingFinder
-		system.onInterfaceOpened = func(name string) { excludingFinder.SetExcluded(name) }
 	}
 	endpoint := &deviceEndpoint{
 		mtu:  options.MTU,

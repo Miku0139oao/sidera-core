@@ -248,9 +248,9 @@ func (n *Inbound) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			}
 			conn = bufio.NewCachedConn(conn, cache)
 		}
-		n.newConnection(ctx, false, &naiveConn{Conn: conn}, userName, source, destination)
+		n.newConnection(ctx, nil, &naiveConn{Conn: conn}, userName, source, destination)
 	} else {
-		n.newConnection(ctx, true, &naiveH2Conn{
+		n.newConnection(ctx, writer, &naiveH2Conn{
 			reader:        request.Body,
 			writer:        writer,
 			flusher:       writer.(http.Flusher),
@@ -259,7 +259,7 @@ func (n *Inbound) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	}
 }
 
-func (n *Inbound) newConnection(ctx context.Context, waitForClose bool, conn net.Conn, userName string, source M.Socksaddr, destination M.Socksaddr) {
+func (n *Inbound) newConnection(ctx context.Context, responseWriter http.ResponseWriter, conn net.Conn, userName string, source M.Socksaddr, destination M.Socksaddr) {
 	if userName != "" {
 		n.logger.InfoContext(ctx, "[", userName, "] inbound connection from ", source)
 		n.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", destination)
@@ -277,11 +277,11 @@ func (n *Inbound) newConnection(ctx context.Context, waitForClose bool, conn net
 	metadata.Destination = destination
 	metadata.OriginDestination = M.SocksaddrFromNet(conn.LocalAddr()).Unwrap()
 	metadata.User = userName
-	if !waitForClose {
+	if responseWriter == nil {
 		n.router.RouteConnectionEx(ctx, conn, metadata, nil)
 	} else {
 		done := make(chan struct{})
-		wrapper := v2rayhttp.NewHTTP2Wrapper(conn)
+		wrapper := v2rayhttp.NewHTTP2Wrapper(conn, responseWriter)
 		n.router.RouteConnectionEx(ctx, wrapper, metadata, N.OnceClose(func(it error) {
 			close(done)
 		}))

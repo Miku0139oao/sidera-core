@@ -9,13 +9,14 @@ import (
 	"time"
 
 	box "github.com/Miku0139oao/sidera-core"
+	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/option"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestReloadTeardownErrorPreventsCandidateCreation(t *testing.T) {
-	expected := errors.New("teardown failed")
+func TestReloadUnfinishedTeardownPreventsCandidateCreation(t *testing.T) {
+	expected := errors.Join(errors.New("teardown failed"), adapter.ErrLifecycleBusy)
 	createCalls := 0
 	_, err := reloadInstance(
 		context.Background(),
@@ -120,4 +121,24 @@ func TestRestoreUsesRandomTemporaryPathWithoutDeletingLegacyCollision(t *testing
 	collisionContent, err := os.ReadFile(legacyCollision)
 	require.NoError(t, err)
 	require.Equal(t, []byte("legitimate source"), collisionContent)
+}
+
+func TestReloadReportsTeardownErrorAndStartsCandidate(t *testing.T) {
+	expected := errors.New("teardown failed")
+	candidateInstance := new(box.Box)
+	outcome, err := reloadInstance(
+		context.Background(), nil, func() {}, option.Options{}, option.Options{}, "runtime.state",
+		reloadOperations{
+			close:   func(*box.Box, context.CancelFunc) error { return expected },
+			capture: func(...option.Options) ([]dashboardFileSnapshot, error) { return nil, nil },
+			create: func(context.Context, option.Options, string, bool) (*box.Box, context.CancelFunc, error) {
+				return candidateInstance, func() {}, nil
+			},
+			restore: func([]dashboardFileSnapshot) error { return nil },
+			verify:  func([]dashboardFileSnapshot) error { return nil },
+		},
+	)
+	require.NoError(t, err)
+	require.Same(t, candidateInstance, outcome.instance)
+	require.ErrorIs(t, outcome.warning, expected)
 }
