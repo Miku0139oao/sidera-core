@@ -443,6 +443,9 @@ func (a *adminAPI) deleteUserGroup(writer http.ResponseWriter, request *http.Req
 			writeAdminError(writer, http.StatusConflict, "資料已被其他操作更新，請重新整理後再試")
 			return
 		}
+	}
+	for _, tag := range tags {
+		record := a.store.Inbounds[tag]
 		previous[tag] = cloneInboundStore(record)
 		updated := cloneInboundStore(record)
 		users := updated.Users[:0]

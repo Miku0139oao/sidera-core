@@ -235,7 +235,6 @@ func TestQuicTryFinishPartialStreamNoPanic(t *testing.T) {
 		x25519Pub: make([]byte, 32),
 		crypto:    map[uint64][]byte{0: {2, 0, 0, 16}}, // declares 20 bytes, only 4 present
 		hsRaw:     [][]byte{make([]byte, helloTailLen)},
-		largest:   -1,
 	}
 	if keys, err := q.tryFinish(); keys != nil || err != nil {
 		t.Fatalf("partial stream: keys=%v err=%v", keys, err)

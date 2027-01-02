@@ -53,3 +53,25 @@ func TestFakeIPStoreKeepsReassignedDomainMapping(t *testing.T) {
 		t.Fatalf("reverse lookup for A = %q (loaded=%v)", domain, loaded)
 	}
 }
+
+func TestFakeIPResetSingleStack(t *testing.T) {
+	cache := New(context.Background(), logger.NOP(), option.CacheFileOptions{
+		Enabled:     true,
+		Path:        filepath.Join(t.TempDir(), "cache.db"),
+		StoreFakeIP: true,
+	})
+	if err := cache.Start(adapter.StartStateInitialize); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cache.Close() })
+	address := netip.MustParseAddr("198.18.0.1")
+	if err := cache.FakeIPStore(address, "old.example"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.FakeIPReset(); err != nil {
+		t.Fatal(err)
+	}
+	if domain, loaded := cache.FakeIPLoad(address); loaded {
+		t.Fatal("kept a mapping after reset: ", domain)
+	}
+}

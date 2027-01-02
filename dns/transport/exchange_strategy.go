@@ -80,9 +80,11 @@ type sequentialCallState struct {
 	continued bool
 }
 
-// ExchangeRace runs all exchangers concurrently; the first success wins and
-// cancels the rest, and when all fail the errors are aggregated.
-func ExchangeRace(ctx context.Context, exchangers []AsyncExchanger, callback func(response *mDNS.Msg, err error)) {
+// ExchangeNames queries one host under several candidate names, in order of
+// preference, either one after another or all at once. The first name that
+// exists is delivered. If none does, the answer for the most preferred name is,
+// or all errors if there is no answer at all.
+func ExchangeNames(ctx context.Context, exchangers []AsyncExchanger, parallel bool, callback func(response *mDNS.Msg, err error)) {
 	if len(exchangers) == 0 {
 		callback(nil, E.New("missing exchangers"))
 		return
@@ -91,49 +93,104 @@ func ExchangeRace(ctx context.Context, exchangers []AsyncExchanger, callback fun
 		exchangers[0](ctx, callback)
 		return
 	}
-	raceCtx, raceCancel := context.WithCancel(ctx)
-	state := &raceState{
-		cancel:    raceCancel,
-		remaining: len(exchangers),
-		callback:  callback,
+	exchangeCtx, cancel := context.WithCancel(ctx)
+	state := &nameExchange{
+		cancel:   cancel,
+		results:  make([]nameResult, len(exchangers)),
+		callback: callback,
 	}
-	for _, exchanger := range exchangers {
-		exchanger(raceCtx, state.complete)
+	if parallel {
+		for index, exchanger := range exchangers {
+			exchanger(exchangeCtx, func(response *mDNS.Msg, err error) {
+				state.complete(index, response, err)
+			})
+		}
+		return
 	}
+	orderedExchangers := make([]AsyncExchanger, 0, len(exchangers))
+	for index, exchanger := range exchangers {
+		orderedExchangers = append(orderedExchangers, func(ctx context.Context, callback func(response *mDNS.Msg, err error)) {
+			exchanger(ctx, func(response *mDNS.Msg, err error) {
+				state.complete(index, response, err)
+				callback(response, err)
+			})
+		})
+	}
+	ExchangeSequential(exchangeCtx, orderedExchangers, nameExists, func(_ *mDNS.Msg, err error) {
+		// Not every name was queried if the context ended in between.
+		state.abort(err)
+	})
 }
 
-type raceState struct {
-	access    sync.Mutex
-	done      bool
-	remaining int
-	errors    []error
-	cancel    context.CancelFunc
-	callback  func(response *mDNS.Msg, err error)
+func nameExists(response *mDNS.Msg, err error) bool {
+	return err == nil && response != nil && response.Rcode == mDNS.RcodeSuccess
 }
 
-func (s *raceState) complete(response *mDNS.Msg, err error) {
+type nameResult struct {
+	completed bool
+	response  *mDNS.Msg
+	err       error
+}
+
+type nameExchange struct {
+	access   sync.Mutex
+	done     bool
+	results  []nameResult
+	cancel   context.CancelFunc
+	callback func(response *mDNS.Msg, err error)
+}
+
+func (s *nameExchange) complete(index int, response *mDNS.Msg, err error) {
 	s.access.Lock()
 	if s.done {
 		s.access.Unlock()
 		return
 	}
-	if err != nil {
-		s.errors = append(s.errors, err)
-		if len(s.errors) < s.remaining {
+	s.results[index] = nameResult{completed: true, response: response, err: err}
+	for _, result := range s.results {
+		if !result.completed {
 			s.access.Unlock()
 			return
 		}
-		raceErrors := s.errors
-		s.done = true
+		if nameExists(result.response, result.err) {
+			s.finishLocked(result.response, nil)
+			return
+		}
+	}
+	s.finishLocked(s.fallbackLocked(nil))
+}
+
+func (s *nameExchange) abort(err error) {
+	s.access.Lock()
+	if s.done {
 		s.access.Unlock()
-		s.cancel()
-		s.callback(nil, E.Errors(raceErrors...))
 		return
 	}
+	s.finishLocked(s.fallbackLocked(err))
+}
+
+func (s *nameExchange) fallbackLocked(err error) (*mDNS.Msg, error) {
+	var nameErrors []error
+	for _, result := range s.results {
+		if result.completed && result.err == nil {
+			return result.response, nil
+		}
+		if result.err != nil {
+			nameErrors = append(nameErrors, result.err)
+		}
+	}
+	if len(nameErrors) == 0 {
+		return nil, err
+	}
+	return nil, E.Errors(nameErrors...)
+}
+
+// finishLocked releases the lock.
+func (s *nameExchange) finishLocked(response *mDNS.Msg, err error) {
 	s.done = true
 	s.access.Unlock()
 	s.cancel()
-	s.callback(response, nil)
+	s.callback(response, err)
 }
 
 func NewFanOutRequest(message *mDNS.Msg, fqdn string, authenticatedData bool) *mDNS.Msg {

@@ -104,7 +104,7 @@ func (m *Manager) Start(stage adapter.StartStage) error {
 
 	m.access.Lock()
 	defer m.access.Unlock()
-	if m.closing || m.closed {
+	if m.closing || m.closed || m.admissionStopped {
 		return os.ErrClosed
 	}
 	m.started = true
@@ -116,16 +116,29 @@ func (m *Manager) Start(stage adapter.StartStage) error {
 }
 
 func (m *Manager) StopAdmission() (err error) {
+	owner := currentGoroutineID()
 	m.access.Lock()
 	if m.closing || m.closed {
 		m.access.Unlock()
 		return os.ErrClosed
 	}
-	if m.lifecycleDepth > 0 {
-		m.access.Unlock()
-		return adapter.ErrLifecycleBusy
-	}
+	// Reject new operations first, so that one in flight cannot still activate
+	// the runtime after the caller was told that the manager is busy.
 	m.admissionStopped = true
+	condition := m.conditionLocked()
+	for m.lifecycleDepth > 0 {
+		// Waiting is unsafe for the operation itself and while it closes a
+		// service, which can wait for this call.
+		if m.lifecycleOwner == owner || m.closeCallbacks > 0 {
+			m.access.Unlock()
+			return adapter.ErrLifecycleBusy
+		}
+		condition.Wait()
+	}
+	if m.closing || m.closed {
+		m.access.Unlock()
+		return os.ErrClosed
+	}
 	services := append([]adapter.Service(nil), m.services...)
 	m.access.Unlock()
 	for _, managedService := range services {
@@ -321,7 +334,7 @@ func (m *Manager) Create(ctx context.Context, logger log.ContextLogger, tag stri
 	name := "service/" + managedService.Type() + "[" + managedService.Tag() + "]"
 
 	m.access.Lock()
-	closing := m.closing || m.closed
+	closing := m.closing || m.closed || m.admissionStopped
 	m.access.Unlock()
 	if closing {
 		return errors.Join(os.ErrClosed, causeIfError(m.closeService(managedService), "close ", name))
@@ -364,7 +377,7 @@ func (m *Manager) Create(ctx context.Context, logger log.ContextLogger, tag stri
 
 	m.access.Lock()
 	currentService, stillExists := m.serviceByTag[tag]
-	stateChanged := stillExists != hasExisting || stillExists && currentService != existingService || m.started != committedStarted || committedStarted && m.stage != committedStage || m.runtimeActive != runtimeActive || m.closing || m.closed
+	stateChanged := stillExists != hasExisting || stillExists && currentService != existingService || m.started != committedStarted || committedStarted && m.stage != committedStage || m.runtimeActive != runtimeActive || m.closing || m.closed || m.admissionStopped
 	if nestedStart {
 		stateChanged = stateChanged || !m.starting || m.startingStage != currentStage
 	}
@@ -434,7 +447,7 @@ func (m *Manager) CommitRuntime(beforeCommit func() (func() error, error)) error
 		return err
 	}
 	m.access.Lock()
-	if m.closing || m.closed {
+	if m.closing || m.closed || m.admissionStopped {
 		m.access.Unlock()
 		return errors.Join(os.ErrClosed, rollback())
 	}
@@ -530,6 +543,7 @@ func causeIfError(err error, message ...any) error {
 func (m *Manager) closeService(managedService adapter.Service) error {
 	m.access.Lock()
 	m.closeCallbacks++
+	m.conditionLocked().Broadcast()
 	m.access.Unlock()
 	defer func() {
 		m.access.Lock()

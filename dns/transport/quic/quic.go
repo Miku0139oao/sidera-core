@@ -137,8 +137,9 @@ func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 			t.connection.Release(conn, true)
 			return nil, err
 		} else {
-			t.connection.Release(conn, true)
-			t.Reset()
+			// Only drop the broken connection: another query may already have
+			// replaced it.
+			t.connection.Invalidate(conn, err)
 			continue
 		}
 	}

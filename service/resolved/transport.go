@@ -269,11 +269,8 @@ func (t *Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callba
 	for _, fqdn := range names {
 		nameExchangers = append(nameExchangers, t.newNameExchanger(servers, message, fqdn))
 	}
-	if question.Qtype == mDNS.TypeA || question.Qtype == mDNS.TypeAAAA {
-		transport.ExchangeRace(ctx, nameExchangers, callback)
-	} else {
-		transport.ExchangeSequential(ctx, nameExchangers, nil, callback)
-	}
+	parallel := question.Qtype == mDNS.TypeA || question.Qtype == mDNS.TypeAAAA
+	transport.ExchangeNames(ctx, nameExchangers, parallel, callback)
 }
 
 func (t *Transport) newNameExchanger(servers *LinkServers, message *mDNS.Msg, fqdn string) transport.AsyncExchanger {

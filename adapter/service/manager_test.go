@@ -602,3 +602,38 @@ func (s *startedCallbackTestService) Start(stage adapter.StartStage) error {
 func (s *startedCallbackTestService) Close() error {
 	return nil
 }
+
+func TestStopAdmissionPreventsRuntimeActivation(t *testing.T) {
+	commitStarted := make(chan struct{})
+	allowCommit := make(chan struct{})
+	registry := NewRegistry()
+	Register[option.StubOptions](registry, "runtime-test", func(context.Context, log.ContextLogger, string, option.StubOptions) (adapter.Service, error) {
+		return &dynamicRuntimeTestService{
+			Adapter:       NewAdapter("runtime-test", "dynamic"),
+			events:        new([]string),
+			commitStarted: commitStarted,
+			allowCommit:   allowCommit,
+		}, nil
+	})
+	logger := log.NewNOPFactory().Logger()
+	manager := NewManager(logger, registry)
+	require.NoError(t, manager.Create(context.Background(), logger, "dynamic", "runtime-test", &option.StubOptions{}))
+	for _, stage := range adapter.ListStartStages {
+		require.NoError(t, manager.Start(stage))
+	}
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- manager.CommitRuntime(nil) }()
+	<-commitStarted
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- manager.StopAdmission() }()
+	select {
+	case err := <-stopDone:
+		t.Errorf("returned during the commit: %v", err)
+		stopDone <- err
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(allowCommit)
+	require.ErrorIs(t, <-commitDone, os.ErrClosed)
+	require.NoError(t, <-stopDone)
+	require.NoError(t, manager.Close())
+}

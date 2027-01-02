@@ -20,7 +20,6 @@ import (
 	"github.com/Miku0139oao/sidera-core/log"
 	"github.com/Miku0139oao/sidera-core/option"
 	"github.com/sagernet/sing/common"
-	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -58,6 +57,7 @@ type HTTPSTransport struct {
 	transportAccess  sync.Mutex
 	transport        httpsRoundTripper
 	transportResetAt time.Time
+	lastResponseAt   time.Time
 	closed           bool
 }
 
@@ -198,13 +198,17 @@ func (t *HTTPSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 		if errors.Is(err, context.DeadlineExceeded) {
 			t.transportAccess.Lock()
 			defer t.transportAccess.Unlock()
-			if t.closed || t.transportResetAt.After(startAt) {
+			// Other queries answered since then prove that the connection works.
+			if t.closed || t.transportResetAt.After(startAt) || t.lastResponseAt.After(startAt) {
 				return nil, err
 			}
 			t.resetTransportLocked()
 		}
 		return nil, err
 	}
+	t.transportAccess.Lock()
+	t.lastResponseAt = time.Now()
+	t.transportAccess.Unlock()
 	return response, nil
 }
 
@@ -218,15 +222,14 @@ func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 	exMessage := message.Copy()
 	exMessage.Id = 0
 	exMessage.Compress = true
-	requestBuffer := buf.NewSize(1 + message.Len())
-	rawMessage, err := exMessage.PackBuffer(requestBuffer.FreeBytes())
+	// The request body can still be read after RoundTrip returned, so it must
+	// not be a pooled buffer.
+	rawMessage, err := exMessage.Pack()
 	if err != nil {
-		requestBuffer.Release()
 		return nil, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, t.destination.String(), bytes.NewReader(rawMessage))
 	if err != nil {
-		requestBuffer.Release()
 		return nil, err
 	}
 	request.Header = t.headers.Clone()
@@ -235,13 +238,11 @@ func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 	t.transportAccess.Lock()
 	if t.closed || t.transport == nil {
 		t.transportAccess.Unlock()
-		requestBuffer.Release()
 		return nil, net.ErrClosed
 	}
 	currentTransport := t.transport
 	t.transportAccess.Unlock()
 	response, err := currentTransport.RoundTrip(request)
-	requestBuffer.Release()
 	if err != nil {
 		return nil, err
 	}

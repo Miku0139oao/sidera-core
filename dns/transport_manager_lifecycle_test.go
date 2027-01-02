@@ -193,3 +193,23 @@ func TestTransportReplacementCloseFailureRetainsOwnership(t *testing.T) {
 		t.Fatalf("old close count = %d, want retry during manager Close", old.closed)
 	}
 }
+
+func TestTransportFallbackDefaultReplacement(t *testing.T) {
+	registry := NewTransportRegistry()
+	candidate := &managerTestTransport{tag: "fallback"}
+	RegisterTransport[option.StubOptions](registry, "test", func(context.Context, log.ContextLogger, string, option.StubOptions) (adapter.DNSTransport, error) {
+		return candidate, nil
+	})
+	// The configured default was removed, so another server took its place.
+	manager := NewTransportManager(log.NewNOPFactory().Logger(), registry, nil, "configured")
+	old := &managerTestTransport{tag: "fallback"}
+	manager.transports = []adapter.DNSTransport{old}
+	manager.transportByTag["fallback"] = old
+	manager.defaultTransport = old
+	if err := manager.Create(context.Background(), log.NewNOPFactory().Logger(), "fallback", "test", &option.StubOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if manager.Default() != candidate {
+		t.Fatal("the default still references the closed transport")
+	}
+}

@@ -3,6 +3,8 @@ package dns
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/canceler"
+	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/task"
@@ -22,12 +25,20 @@ import (
 
 func NewDNSConnection(ctx context.Context, router adapter.DNSRouter, conn net.Conn, metadata adapter.InboundContext) error {
 	metadata.Destination = M.Socksaddr{}
-	var writeAccess sync.Mutex
+	var (
+		writeAccess sync.Mutex
+		pending     sync.WaitGroup
+	)
 	for {
 		conn.SetReadDeadline(time.Now().Add(C.DNSTimeout))
 		var queryLength uint16
 		err := binary.Read(conn, binary.BigEndian, &queryLength)
 		if err != nil {
+			// The client may close its sending side, or just have nothing more to
+			// ask, while it waits for responses. The caller closes the connection.
+			if errors.Is(err, io.EOF) || E.IsTimeout(err) {
+				waitPendingResponses(ctx, &pending)
+			}
 			return err
 		}
 		if queryLength == 0 {
@@ -46,13 +57,34 @@ func NewDNSConnection(ctx context.Context, router adapter.DNSRouter, conn net.Co
 			return err
 		}
 		metadataInQuery := metadata
+		pending.Add(1)
 		router.ExchangeAsync(adapter.WithContext(ctx, &metadataInQuery), &message, adapter.DNSQueryOptions{}, func(response *mDNS.Msg, err error) {
 			if err != nil {
 				conn.Close()
+				pending.Done()
 				return
 			}
-			go writeStreamResponse(conn, &writeAccess, response)
+			go func() {
+				defer pending.Done()
+				writeStreamResponse(conn, &writeAccess, response)
+			}()
 		})
+	}
+}
+
+func waitPendingResponses(ctx context.Context, pending *sync.WaitGroup) {
+	done := make(chan struct{})
+	go func() {
+		pending.Wait()
+		close(done)
+	}()
+	// One timeout for the query and one for writing its response.
+	timer := time.NewTimer(2 * C.DNSTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-timer.C:
 	}
 }
 
@@ -70,6 +102,7 @@ func writeStreamResponse(conn net.Conn, writeAccess *sync.Mutex, response *mDNS.
 	responseBuffer.Truncate(len(n))
 	binary.BigEndian.PutUint16(responseBuffer.ExtendHeader(2), uint16(len(n)))
 	writeAccess.Lock()
+	conn.SetWriteDeadline(time.Now().Add(C.DNSTimeout))
 	conn.Write(responseBuffer.Bytes())
 	writeAccess.Unlock()
 }

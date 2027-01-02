@@ -54,6 +54,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	default:
 		return nil, E.New("invalid obfs_prefix: ", obfsPrefix)
 	}
+	// The protocol does not discover the path MTU, so larger packets have to be
+	// fragmented.
+	options.UDPFragmentDefault = true
 	options.MTU = mtu
 	options.ObfsPrefix = obfsPrefix
 	return &Inbound{
@@ -125,8 +128,14 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 }
 
 func (h *Inbound) Close() error {
+	var serverErr error
 	if h.server != nil {
-		return h.server.Close()
+		serverErr = h.server.Close()
 	}
-	return h.listener.Close()
+	// The server already closed the socket, but not what the listener registered.
+	listenerErr := h.listener.Close()
+	if h.server != nil && E.IsClosed(listenerErr) {
+		listenerErr = nil
+	}
+	return E.Errors(serverErr, listenerErr)
 }

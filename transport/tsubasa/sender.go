@@ -467,11 +467,12 @@ func (s *sender) queue(f streamFrame, fec bool, budget int, now time.Time, emit 
 	} else {
 		own = appendFrameInts(make([]byte, 0, len(f.data)+48), pn, pn-s.floor())
 	}
+	first := s.first
 	if fec {
-		if s.first == 0 {
-			s.first, s.started = pn, now
+		if first == 0 {
+			first = pn
 		}
-		own = appendStreamFrame(own, streamFrame{kind: frameMember, id: uint64(len(s.sources) / 2), offset: pn - s.first})
+		own = appendStreamFrame(own, streamFrame{kind: frameMember, id: uint64(len(s.sources) / 2), offset: pn - first})
 	}
 	own = appendStreamFrame(own, f)
 	if len(own) > budget {
@@ -494,6 +495,10 @@ func (s *sender) queue(f streamFrame, fec bool, budget int, now time.Time, emit 
 	}
 	s.next++
 	if fec {
+		// A stripe begins with its first packet that was really sent.
+		if s.first == 0 {
+			s.first, s.started = first, now
+		}
 		mid := (len(own) + 1) / 2
 		s.sources = append(s.sources, own[:mid], own[mid:])
 		if tok != nil && s.retainBuf != nil {
@@ -518,10 +523,13 @@ func (s *sender) queue(f streamFrame, fec bool, budget int, now time.Time, emit 
 // 完整的条带只在最近有重传（fecHold 内）时加送修复，干净路径省下固定开销；
 // 服务端明确开启 fec 時可設 fecAlways 保持連續修復，避免長連線閒置後掉包卡住。
 func (s *sender) flush(emit func([]byte) error, now time.Time, full bool) error {
-	if full && !s.fecAlways && now.Sub(s.lossAt) > fecHold {
+	if len(s.sources) == 0 || full && !s.fecAlways && now.Sub(s.lossAt) > fecHold {
 		s.clearStripe()
 		return nil
 	}
+	// The repairs describe the packet numbers up to now. A stripe that could not
+	// be completed is given up, as later packets would not fit its description.
+	defer s.clearStripe()
 	// 种子 0、1 在八个相邻源对上均线性独立，可恢复任一完整成员。
 	f := streamFrame{kind: frameRepair, id: s.first, offset: s.next - 1 - s.first, value: uint64(len(s.sources) / 2)}
 	for f.seed = 0; f.seed < 2; f.seed++ {
@@ -532,7 +540,6 @@ func (s *sender) flush(emit func([]byte) error, now time.Time, full bool) error 
 		}
 		s.next++
 	}
-	s.clearStripe()
 	return nil
 }
 
@@ -581,16 +588,25 @@ func (s *sender) probeWait() time.Duration {
 // 修复包、数据报或探针），对端 next 卡在缺口上不动；这个包让对端 base 越过
 // 缺口，累计确认才能继续前进。
 func (s *sender) probe(now time.Time, emit func([]byte) error, floor uint64) error {
-	s.probeAck, s.probeAt = s.acked, now
 	p := appendFrameInts(nil, s.next, s.next-floor)
 	if err := emit(append(p, framePing)); err != nil {
 		return err
 	}
+	s.probeAck, s.probeAt = s.acked, now
 	s.next++
 	return nil
 }
 
 func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
+	ok, err := s.retransmit(now, emit)
+	if errors.Is(err, errSendWindow) {
+		// The output queue is full for the moment. The next tick tries again.
+		return true, nil
+	}
+	return ok, err
+}
+
+func (s *sender) retransmit(now time.Time, emit func([]byte) error) (bool, error) {
 	if s.first != 0 && now.Sub(s.started) >= stripeWait {
 		if err := s.flush(emit, now, false); err != nil {
 			return false, err

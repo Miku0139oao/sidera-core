@@ -131,6 +131,20 @@ type hybridReplyFields struct {
 	here     *byte
 }
 
+var errJoinRejected = errors.New("tsubasa: the server did not add the path to the session")
+
+// checkJoin reports whether a path handshake reached the session it asked for.
+// A server that does not know the session, or paths at all, starts a new one.
+func (h *hybridInitiator) checkJoin(keys *sessionKeys) error {
+	if h.join == nil {
+		return nil
+	}
+	if h.answered != nil && *h.answered == 0 || h.answered == nil && keys.id != h.join.session {
+		return errJoinRejected
+	}
+	return nil
+}
+
 func parseHybridResponse(pt []byte) (hybridReplyFields, error) {
 	var out hybridReplyFields
 	if len(pt) < 12 {

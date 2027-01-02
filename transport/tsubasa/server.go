@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"os"
@@ -1908,18 +1909,13 @@ func (st *serverStream) dropLocked(err error) {
 			st.s.retired = make(map[uint64]retiredStream)
 		}
 		if len(st.s.retired) >= 2*maxStreams {
-			var oldestID uint64
-			var oldest retiredStream
-			first := true
-			for id, rs := range st.s.retired {
-				if first || id < oldestID {
-					oldestID, oldest, first = id, rs, false
-				}
+			// No credit for what did not arrive: it would raise the limit of
+			// the connection for good.
+			oldestID := uint64(math.MaxUint64)
+			for id := range st.s.retired {
+				oldestID = min(oldestID, id)
 			}
 			delete(st.s.retired, oldestID)
-			if oldest.limit > oldest.highest {
-				st.s.creditLocked(oldest.limit - oldest.highest)
-			}
 		}
 		st.s.retired[st.id] = retiredStream{highest: st.highest, limit: st.lastCredit + st.s.server.cfg.StreamWindow, finish: st.finish}
 	}

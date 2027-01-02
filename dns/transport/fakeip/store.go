@@ -28,6 +28,12 @@ type Store struct {
 }
 
 func NewStore(ctx context.Context, logger logger.Logger, inet4Range netip.Prefix, inet6Range netip.Prefix) (*Store, error) {
+	if inet4Range.IsValid() {
+		inet4Range = inet4Range.Masked()
+	}
+	if inet6Range.IsValid() {
+		inet6Range = inet6Range.Masked()
+	}
 	store := &Store{
 		ctx:        ctx,
 		logger:     logger,

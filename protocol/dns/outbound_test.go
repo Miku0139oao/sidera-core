@@ -65,12 +65,15 @@ func TestOutboundNewConnectionReportsHandshakeSuccess(t *testing.T) {
 	require.NoError(t, err)
 	_, err = clientConn.Write(raw)
 	require.NoError(t, err)
+	var query streamDNSQuery
 	select {
-	case <-router.queries:
+	case query = <-router.queries:
 	case <-time.After(time.Second):
 		t.Fatal("NewConnection did not read the DNS query")
 	}
 	clientConn.Close()
+	// The query may still be answered after the client stopped sending.
+	query.callback(nil, context.Canceled)
 	select {
 	case closeErr := <-closeErrCh:
 		require.Error(t, closeErr)
