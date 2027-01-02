@@ -18,6 +18,7 @@ func (*serverBatchIO) newWriteMsgs() []ipv4.Message    { return nil }
 func (*serverBatchIO) readBatch(_ []ipv4.Message) (int, error) {
 	return 0, nil
 }
+
 func (*serverBatchIO) writeBatch(_ []ipv4.Message) (int, error) {
 	return 0, nil
 }

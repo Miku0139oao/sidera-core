@@ -70,7 +70,7 @@ func TestFECAddVectorMatchesTable(t *testing.T) {
 func TestFECRecover(t *testing.T) {
 	want := [][]byte{{}, {3, 4}, bytes.Repeat([]byte{0xff}, 300), {7}}
 	repairs := make(map[uint32][]byte)
-	for seed := uint32(0); seed < 8; seed++ {
+	for seed := range uint32(8) {
 		repairs[seed] = handshakeFEC.encodeRepair(want, seed)
 	}
 	for mask := 0; mask < 1<<len(want); mask++ {
@@ -113,7 +113,7 @@ func TestFECParallelStripeRecovery(t *testing.T) {
 	}
 	want := make([][]byte, 0, 2*packets)
 	sources := make([][]byte, 0, 2*packets)
-	for i := 0; i < packets; i++ {
+	for range packets {
 		raw := make([]byte, 1350+int(rnd())%40)
 		for j := range raw {
 			raw[j] = rnd()
@@ -123,7 +123,7 @@ func TestFECParallelStripeRecovery(t *testing.T) {
 		sources = append(sources, raw[:mid], raw[mid:])
 	}
 	repairs := make(map[uint32][]byte)
-	for seed := uint32(0); seed < 40; seed++ {
+	for seed := range uint32(40) {
 		repairs[seed] = streamFEC.encodeRepair(sources, seed)
 	}
 	got := append([][]byte(nil), sources...)
@@ -159,7 +159,7 @@ func TestFECAllMissingSources(t *testing.T) {
 		sources[i] = b
 	}
 	repairs := make(map[uint32][]byte, n)
-	for seed := uint32(0); seed < n; seed++ {
+	for seed := range uint32(n) {
 		repairs[seed] = streamFEC.encodeRepair(sources, seed)
 	}
 	got := make([][]byte, n)

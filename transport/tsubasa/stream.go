@@ -31,6 +31,7 @@ type stream struct {
 	readDeadline, writeDeadline pipe.Deadline
 	sent, limit                 uint64
 	writeClosed, limitSet       bool
+	writeErr                    error // set once the server stopped reading
 
 	read, next, highest, lastCredit uint64
 	fin                             bool
@@ -128,8 +129,16 @@ func (c *Client) deliver(f streamFrame) {
 		}
 		c.notify()
 	case frameReset:
-		if s != nil {
-			s.dropLocked(errors.New("tsubasa: stream reset by peer"))
+		if s == nil {
+			break
+		}
+		err := errors.New("tsubasa: stream reset by peer")
+		if s.fin && s.udp == nil {
+			// The download is complete, but may not have been read yet.
+			s.writeErr = err
+			c.notify()
+		} else {
+			s.dropLocked(err)
 		}
 	case frameDatagram:
 		if s != nil && s.udp != nil {
@@ -284,7 +293,11 @@ func (c *Client) consume(n uint64) {
 }
 
 // 本地 Close 后，对端在途数据仍会占用共享窗口。只归还新增区间，避免重复计数。
-type retiredStream struct{ highest, limit uint64 }
+type retiredStream struct {
+	highest, limit uint64
+	reset          bool          // the peer was told to stop, client only
+	finish         *streamFinish // server only
+}
 
 func (c *Client) lateData(f streamFrame) {
 	prev, ok := c.retired[f.id]
@@ -296,6 +309,12 @@ func (c *Client) lateData(f streamFrame) {
 	if f.fin {
 		delete(c.retired, f.id)
 	} else {
+		if !prev.reset {
+			// Nobody reads the download anymore. Without a reset the server
+			// would be stuck sending it once the window is exhausted.
+			prev.reset = true
+			c.send(streamFrame{kind: frameReset, id: f.id, value: 1})
+		}
 		prev.highest = end
 		c.retired[f.id] = prev
 	}
@@ -317,6 +336,9 @@ func (s *stream) Write(b []byte) (int, error) {
 	for {
 		if s.err != nil {
 			return written, s.err
+		}
+		if s.writeErr != nil {
+			return written, s.writeErr
 		}
 		if s.writeClosed {
 			return written, net.ErrClosed
@@ -406,7 +428,7 @@ func (s *stream) dropLocked(err error) {
 				s.c.credit(oldest.limit - oldest.highest)
 			}
 		}
-		s.c.retired[s.id] = retiredStream{s.highest, s.lastCredit + streamWindow}
+		s.c.retired[s.id] = retiredStream{highest: s.highest, limit: s.lastCredit + streamWindow}
 	}
 	s.c.consume(s.highest - s.read)
 	s.input = bytes.Buffer{}
@@ -420,7 +442,14 @@ func (s *stream) closeLocked() error {
 		return nil
 	}
 	err := s.closeWriteLocked()
+	abandoned := s.udp == nil && !s.fin && s.highest > s.read
 	s.dropLocked(net.ErrClosed)
+	if retired, ok := s.c.retired[s.id]; ok && abandoned {
+		// The server may be waiting for a window that will not open again.
+		retired.reset = true
+		s.c.retired[s.id] = retired
+		s.c.send(streamFrame{kind: frameReset, id: s.id, value: 1})
+	}
 	return err
 }
 

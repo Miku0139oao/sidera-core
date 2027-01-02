@@ -109,7 +109,9 @@ func (p *packetConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 			return 0, err
 		}
 		if len(b) > c.budget-64 {
-			return 0, errors.New("tsubasa: UDP datagram exceeds packet budget")
+			// Dropped like on any path with a smaller MTU. An error would make
+			// the router close the connection.
+			return len(b), nil
 		}
 		s := p.flows[target]
 		// Each stream occupies a remote socket, so one packet connection may
