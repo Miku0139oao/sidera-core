@@ -3,10 +3,13 @@ package group
 import (
 	"context"
 	"net"
+	"net/netip"
 	"slices"
+	"time"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/adapter/outbound"
+	"github.com/Miku0139oao/sidera-core/common/dialer"
 	"github.com/Miku0139oao/sidera-core/common/interrupt"
 	"github.com/Miku0139oao/sidera-core/common/urltest"
 	C "github.com/Miku0139oao/sidera-core/constant"
@@ -28,6 +31,9 @@ var (
 	_ adapter.OutboundGroup           = (*Selector)(nil)
 	_ adapter.ConnectionHandler       = (*Selector)(nil)
 	_ adapter.PacketConnectionHandler = (*Selector)(nil)
+
+	_ dialer.ParallelNetworkDialer       = (*Selector)(nil)
+	_ dialer.PacketDialerWithDestination = (*Selector)(nil)
 )
 
 type Selector struct {
@@ -164,6 +170,38 @@ func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 		return nil, err
 	}
 	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+}
+
+func (s *Selector) DialParallelNetwork(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.Conn, error) {
+	conn, err := dialer.DialSerialNetwork(ctx, s.selected.Load(), network, destination, destinationAddresses, strategy, interfaceType, fallbackInterfaceType, fallbackDelay)
+	if err != nil {
+		return nil, err
+	}
+	return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+}
+
+func (s *Selector) ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.PacketConn, netip.Addr, error) {
+	conn, destinationAddress, err := dialer.ListenSerialNetworkPacket(ctx, s.selected.Load(), destination, destinationAddresses, strategy, interfaceType, fallbackInterfaceType, fallbackDelay)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), destinationAddress, nil
+}
+
+func (s *Selector) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+	conn, destinationAddress, err := listenPacketWithDestination(ctx, s.selected.Load(), destination)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), destinationAddress, nil
+}
+
+func listenPacketWithDestination(ctx context.Context, member N.Dialer, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+	if packetDialer, withDestination := member.(dialer.PacketDialerWithDestination); withDestination {
+		return packetDialer.ListenPacketWithDestination(ctx, destination)
+	}
+	conn, err := member.ListenPacket(ctx, destination)
+	return conn, netip.Addr{}, err
 }
 
 func (s *Selector) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {

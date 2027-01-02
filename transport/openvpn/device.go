@@ -36,19 +36,19 @@ type Device interface {
 }
 
 type DeviceOptions struct {
-	Context          context.Context
-	Logger           logger.ContextLogger
-	System           bool
-	Handler          tun.Handler
-	UDPTimeout       time.Duration
-	ICMPTimeout      time.Duration
-	UDPMapping       tun.NATMapping
-	UDPFiltering     tun.NATFiltering
-	UDPNATMax        uint32
-	InterfaceFinder  control.InterfaceFinder
-	Name             string
-	MTU              uint32
-	Configuration    Configuration
+	Context         context.Context
+	Logger          logger.ContextLogger
+	System          bool
+	Handler         tun.Handler
+	UDPTimeout      time.Duration
+	ICMPTimeout     time.Duration
+	UDPMapping      tun.NATMapping
+	UDPFiltering    tun.NATFiltering
+	UDPNATMax       uint32
+	InterfaceFinder control.InterfaceFinder
+	Name            string
+	MTU             uint32
+	Configuration   Configuration
 }
 
 type Configuration struct {

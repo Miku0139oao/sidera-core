@@ -60,17 +60,17 @@ type Transport struct {
 	updateCancel            context.CancelFunc
 	// fetchAccess serializes DHCP exchanges. It is taken before transportLock,
 	// which guards the results and is never held during an exchange.
-	fetchAccess             sync.Mutex
-	transportLock           sync.RWMutex
-	updatedAt               time.Time
-	lastError               error
-	servers                 []M.Socksaddr
-	serverTransports        []adapter.DNSTransport
-	refreshing              atomic.Bool
-	search                  []string
-	ndots                   int
-	attempts                int
-	optional                bool
+	fetchAccess      sync.Mutex
+	transportLock    sync.RWMutex
+	updatedAt        time.Time
+	lastError        error
+	servers          []M.Socksaddr
+	serverTransports []adapter.DNSTransport
+	refreshing       atomic.Bool
+	search           []string
+	ndots            int
+	attempts         int
+	optional         bool
 	// fetchServersHook replaces the DHCP exchange in tests.
 	fetchServersHook func(ctx context.Context, iface *control.Interface) error
 }

@@ -34,11 +34,11 @@ type DeviceOptions struct {
 	UDPNATMax       uint32
 	NetworkMonitor  tun.NetworkUpdateMonitor
 	InterfaceFinder control.InterfaceFinder
-	CreateDialer     func(interfaceName string) N.Dialer
-	Name             string
-	MTU              uint32
-	Address          []netip.Prefix
-	AllowedAddress   []netip.Prefix
+	CreateDialer    func(interfaceName string) N.Dialer
+	Name            string
+	MTU             uint32
+	Address         []netip.Prefix
+	AllowedAddress  []netip.Prefix
 }
 
 func NewDevice(options DeviceOptions) (Device, error) {

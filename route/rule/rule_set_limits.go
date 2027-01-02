@@ -246,7 +246,7 @@ func validateBinaryDefaultRule(reader *bufio.Reader, budget *ruleSetLimitBudget)
 				return err
 			}
 		case 2, 16:
-			if err = skipSuccinctSet(reader, budget); err != nil {
+			if err = skipSuccinctSet(reader); err != nil {
 				return err
 			}
 		case 5, 6:
@@ -279,6 +279,10 @@ func skipCountedFixed(reader *bufio.Reader, width uint64, budget *ruleSetLimitBu
 	if err = budget.addEntries(count); err != nil {
 		return err
 	}
+	return discardFixed(reader, count, width)
+}
+
+func discardFixed(reader io.Reader, count uint64, width uint64) error {
 	if count > maxRemoteRuleSetDecompressedSize/width {
 		return E.New("rule-set collection size exceeds limit")
 	}
@@ -312,7 +316,7 @@ func skipStringList(reader *bufio.Reader, budget *ruleSetLimitBudget) error {
 	return nil
 }
 
-func skipSuccinctSet(reader *bufio.Reader, budget *ruleSetLimitBudget) error {
+func skipSuccinctSet(reader *bufio.Reader) error {
 	version, err := reader.ReadByte()
 	if err != nil {
 		return err
@@ -320,13 +324,19 @@ func skipSuccinctSet(reader *bufio.Reader, budget *ruleSetLimitBudget) error {
 	if version != 0 {
 		return E.New("unsupported domain matcher version: ", version)
 	}
-	if err = skipCountedFixed(reader, 8, budget); err != nil {
-		return err
+	// Leaves, label bitmap and labels hold bits and single bytes, several per
+	// domain, so they are bounded by size only: counting them as entries would
+	// reject ordinary lists of a few hundred thousand domains.
+	for _, width := range []uint64{8, 8, 1} {
+		count, readErr := binary.ReadUvarint(reader)
+		if readErr != nil {
+			return readErr
+		}
+		if err = discardFixed(reader, count, width); err != nil {
+			return err
+		}
 	}
-	if err = skipCountedFixed(reader, 8, budget); err != nil {
-		return err
-	}
-	return skipCountedFixed(reader, 1, budget)
+	return nil
 }
 
 func skipIPSet(reader *bufio.Reader, budget *ruleSetLimitBudget) error {

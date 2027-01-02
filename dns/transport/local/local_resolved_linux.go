@@ -76,7 +76,7 @@ type DBusResolvedResolver struct {
 
 type resolvedServerSet struct {
 	specification resolvedServerSetSpecification
-	servers []resolvedServer
+	servers       []resolvedServer
 }
 
 type resolvedServerSetSpecification struct {
