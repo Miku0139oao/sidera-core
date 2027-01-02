@@ -41,6 +41,7 @@ const (
 	// Clients give up a handshake after five seconds and ping every fifteen.
 	serverHandshakeTimeout = 10 * time.Second
 	serverEvictIdle        = 45 * time.Second
+	serverEvictHandshake   = 2 * time.Second
 )
 
 const serverFrameHeadroom = 7
@@ -298,8 +299,9 @@ func (s *Server) Close() error {
 	var sessions []*serverSession
 	s.sessions.Range(func(k, v any) bool {
 		sessions = append(sessions, v.(*serverSession))
-		s.sessions.Delete(k)
-		s.numSess.Add(-1)
+		if s.sessions.CompareAndDelete(k, v) {
+			s.numSess.Add(-1)
+		}
 		return true
 	})
 	s.mu.Unlock()
@@ -415,18 +417,22 @@ func (s *Server) dropHalfOpen(confirmed *serverSession, addr net.Addr) {
 	})
 }
 
-// evictIdleLocked makes room for a new session by removing the one that has
-// been silent for the longest time, if its client must be gone.
+// evictIdleLocked makes room for a new session by removing the one that is
+// overdue for the longest time, if its client seems to be gone.
 func (s *Server) evictIdleLocked(now time.Time) bool {
 	var victim *serverSession
-	oldest := now.Add(-serverEvictIdle)
+	var longest time.Duration
 	s.sessions.Range(func(_, v any) bool {
 		sess := v.(*serverSession)
 		sess.mu.Lock()
-		last := sess.lastRecv
+		limit := min(s.cfg.IdleTimeout, serverEvictIdle)
+		if !sess.confirmed {
+			limit = min(limit, serverEvictHandshake)
+		}
+		overdue := now.Sub(sess.lastRecv) - limit
 		sess.mu.Unlock()
-		if last.Before(oldest) {
-			victim, oldest = sess, last
+		if overdue > longest {
+			victim, longest = sess, overdue
 		}
 		return true
 	})
@@ -695,6 +701,7 @@ type serverSession struct {
 	flows        map[uint64]*serverStream
 	udpFlows     map[uint64]*serverPacketConn
 	retired      map[uint64]retiredStream
+	finishing    map[uint64]*streamFinish
 	sent         uint64
 	connMax      uint64
 	connLimitSet bool
@@ -762,10 +769,11 @@ func (s *serverSession) start() {
 	}()
 }
 
-func (s *serverSession) confirmLocked(addr net.Addr) {
+func (s *serverSession) confirmLocked() {
 	if !s.confirmed {
 		s.confirmed = true
-		go s.server.dropHalfOpen(s, addr)
+		// The packet may have come from another path than the handshake.
+		go s.server.dropHalfOpen(s, s.pathAddrs[0])
 	}
 }
 
@@ -831,7 +839,7 @@ func (s *serverSession) handlePacket(pkt []byte, addr net.Addr, now time.Time) {
 			s.initialKeys = nil
 			s.pathAddrs[path] = addr
 			s.lastRecv = now
-			s.confirmLocked(addr)
+			s.confirmLocked()
 			s.mu.Unlock()
 			s.start()
 			s.mu.Lock()
@@ -1009,7 +1017,7 @@ func buildKEMPacket(keys *sessionKeys, path, kind, n, index byte, seed uint32, d
 
 func (s *serverSession) handleDataFrameLocked(path byte, counter uint64, frame []byte, addr net.Addr, now time.Time) {
 	s.lastRecv = now
-	s.confirmLocked(addr)
+	s.confirmLocked()
 	if counter >= s.pathHighest[path] {
 		s.pathHighest[path] = counter
 		s.pathAddrs[path] = addr
@@ -1362,6 +1370,9 @@ func (s *serverSession) maintenance() {
 					s.sendAckLocked()
 					s.settleAgain, s.settleAt = settleRepeats, now.Add(s.reportGap())
 				}
+				for id, f := range s.finishing {
+					s.finishLocked(id, f)
+				}
 				ok, err := s.sender.tick(now, s.emitLocked)
 				if err != nil || !ok {
 					go s.shutdown(os.ErrDeadlineExceeded)
@@ -1517,7 +1528,13 @@ func (s *serverSession) deliverLocked(f streamFrame) {
 		}
 	case frameReset:
 		if st := s.flows[f.id]; st != nil {
-			st.dropLocked(net.ErrClosed)
+			if st.fin {
+				// The upload is complete, but may not have been read yet.
+				st.writeErr = net.ErrClosed
+				s.notify()
+			} else {
+				st.dropLocked(net.ErrClosed)
+			}
 		}
 		if pc := s.udpFlows[f.id]; pc != nil {
 			pc.dropLocked(net.ErrClosed)
@@ -1537,6 +1554,10 @@ func (s *serverSession) lateDataLocked(f streamFrame) {
 	if f.fin {
 		delete(s.retired, f.id)
 	} else {
+		if prev.finish != nil && !prev.finish.stop {
+			prev.finish.stop = true
+			s.finishLocked(f.id, prev.finish)
+		}
 		prev.highest = end
 		s.retired[f.id] = prev
 	}
@@ -1648,7 +1669,9 @@ type serverStream struct {
 	err                         error
 	readDeadline, writeDeadline pipe.Deadline
 	sent, limit                 uint64
-	writeClosed, limitSet       bool
+	limitSet                    bool
+	finish                      *streamFinish // set once the write side is closed
+	writeErr                    error         // set once the client stopped reading
 
 	read, next, highest, lastCredit uint64
 	fin                             bool
@@ -1667,6 +1690,7 @@ func (st *serverStream) receiveLocked(f streamFrame) {
 	}
 	if f.fin {
 		st.fin = true
+		st.s.notify()
 	}
 	if end <= st.next {
 		return
@@ -1737,7 +1761,10 @@ func (st *serverStream) Write(b []byte) (int, error) {
 		if st.err != nil {
 			return written, st.err
 		}
-		if st.writeClosed {
+		if st.writeErr != nil {
+			return written, st.writeErr
+		}
+		if st.finish != nil {
 			return written, net.ErrClosed
 		}
 		if s.err != nil {
@@ -1805,31 +1832,52 @@ func (st *serverStream) Write(b []byte) (int, error) {
 	return written, nil
 }
 
+// streamFinish tracks the end of a download. Maintenance retries whatever could
+// not be sent at once.
+type streamFinish struct {
+	offset uint64
+	pn     uint64 // the packet with the FIN, once sent
+	stop   bool   // reset the upload, as nobody reads it anymore
+}
+
+func (s *serverSession) finishLocked(id uint64, f *streamFinish) {
+	if f.pn == 0 {
+		pn := s.sender.next
+		if s.sendFrameLocked(streamFrame{kind: frameData, id: id, offset: f.offset, fin: true}) == nil {
+			f.pn = pn
+		}
+	}
+	// A reset overtaking the download would discard the rest of it.
+	done := f.pn != 0 && (!f.stop || s.sender.acked > f.pn &&
+		s.sendFrameLocked(streamFrame{kind: frameReset, id: id, value: 1}) == nil)
+	if done {
+		delete(s.finishing, id)
+		return
+	}
+	if s.finishing == nil {
+		s.finishing = make(map[uint64]*streamFinish)
+	}
+	s.finishing[id] = f
+}
+
 // CloseWrite ends the download and keeps receiving the upload.
 func (st *serverStream) CloseWrite() error {
-	s := st.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	st.s.mu.Lock()
+	defer st.s.mu.Unlock()
 	if st.err != nil {
 		return st.err
 	}
-	if st.writeClosed {
-		return nil
+	st.closeWriteLocked()
+	return nil
+}
+
+func (st *serverStream) closeWriteLocked() {
+	if st.finish != nil {
+		return
 	}
-	st.writeClosed = true
-	s.notify()
-	for {
-		err := s.sendFrameLocked(streamFrame{kind: frameData, id: st.id, offset: st.sent, fin: true})
-		if !errors.Is(err, errSendWindow) {
-			return err
-		}
-		if err = s.waitLocked(st.writeDeadline.Wait()); err != nil {
-			return err
-		}
-		if st.err != nil {
-			return st.err
-		}
-	}
+	st.finish = &streamFinish{offset: st.sent}
+	st.s.finishLocked(st.id, st.finish)
+	st.s.notify()
 }
 
 func (st *serverStream) Close() error {
@@ -1839,9 +1887,11 @@ func (st *serverStream) Close() error {
 	if st.err != nil {
 		return nil
 	}
-	if !st.writeClosed {
-		st.writeClosed = true
-		_ = s.sendFrameLocked(streamFrame{kind: frameData, id: st.id, offset: st.sent, fin: true})
+	st.closeWriteLocked()
+	if !st.fin && st.highest > st.read {
+		// The client may be waiting for a window that will not open again.
+		st.finish.stop = true
+		s.finishLocked(st.id, st.finish)
 	}
 	st.dropLocked(net.ErrClosed)
 	return nil
@@ -1871,7 +1921,7 @@ func (st *serverStream) dropLocked(err error) {
 				st.s.creditLocked(oldest.limit - oldest.highest)
 			}
 		}
-		st.s.retired[st.id] = retiredStream{highest: st.highest, limit: st.lastCredit + st.s.server.cfg.StreamWindow}
+		st.s.retired[st.id] = retiredStream{highest: st.highest, limit: st.lastCredit + st.s.server.cfg.StreamWindow, finish: st.finish}
 	}
 	st.s.creditLocked(st.highest - st.read)
 	st.input = bytes.Buffer{}

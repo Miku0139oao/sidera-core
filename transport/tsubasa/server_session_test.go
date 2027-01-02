@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 )
@@ -195,29 +196,154 @@ func TestServerStreamHalfClose(t *testing.T) {
 	}
 }
 
-func TestServerStopsAbandonedDownload(t *testing.T) {
-	stopped := make(chan struct{})
+func TestServerNoticesDelayedFIN(t *testing.T) {
+	finished := make(chan error, 1)
 	_, dial := startTestSession(t, 0, ServerConfig{
 		OnStream: func(_ context.Context, conn net.Conn, _ string, _ net.Addr) {
-			defer close(stopped)
 			defer conn.Close()
-			block := make([]byte, 64<<10)
-			for {
-				if _, err := conn.Write(block); err != nil {
-					return
-				}
-			}
+			_ = conn.(interface{ CloseWrite() error }).CloseWrite()
+			_, err := io.Copy(io.Discard, conn)
+			finished <- err
 		},
 	})
 	stream, err := dial().OpenStream(context.Background(), "example.org:80")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = io.ReadFull(stream, make([]byte, 1<<20)); err != nil {
+	defer stream.Close()
+	if _, err = stream.Write([]byte("upload")); err != nil {
 		t.Fatal(err)
 	}
-	_ = stream.Close()
-	receiveOne(t, "the server to stop sending", stopped)
+	time.Sleep(300 * time.Millisecond) // The server has read everything and waits.
+	if err = stream.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if err = receiveOne(t, "the FIN", finished); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServerStopsAbandonedDownload(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		read int64
+		wait time.Duration
+	}{
+		{"active", 1 << 20, 0},
+		// The server waits for a window that the client does not open anymore.
+		{"window exhausted", 1, time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stopped := make(chan struct{})
+			_, dial := startTestSession(t, 0, ServerConfig{
+				StreamWindow: 2 << 20,
+				OnStream: func(_ context.Context, conn net.Conn, _ string, _ net.Addr) {
+					defer close(stopped)
+					defer conn.Close()
+					block := make([]byte, 64<<10)
+					for {
+						if _, err := conn.Write(block); err != nil {
+							return
+						}
+					}
+				},
+			})
+			stream, err := dial().OpenStream(context.Background(), "example.org:80")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = io.CopyN(io.Discard, stream, test.read); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(test.wait)
+			_ = stream.Close()
+			receiveOne(t, "the server to stop sending", stopped)
+		})
+	}
+}
+
+func TestServerStopsRejectedUpload(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		wait time.Duration
+	}{{"active", 0}, {"window exhausted", time.Second}} {
+		t.Run(test.name, func(t *testing.T) {
+			response := bytes.Repeat([]byte("rejected"), 10_000)
+			_, dial := startTestSession(t, 20*time.Millisecond, ServerConfig{
+				StreamWindow: 1 << 20,
+				OnStream: func(_ context.Context, conn net.Conn, _ string, _ net.Addr) {
+					time.Sleep(test.wait)
+					_, _ = conn.Write(response)
+					_ = conn.Close()
+				},
+			})
+			stream, err := dial().OpenStream(context.Background(), "example.org:80")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			stopped := make(chan struct{})
+			go func() {
+				defer close(stopped)
+				block := make([]byte, 64<<10)
+				for {
+					if _, err := stream.Write(block); err != nil {
+						return
+					}
+				}
+			}()
+			receiveOne(t, "the client to stop sending", stopped)
+			_ = stream.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if content, err := io.ReadAll(stream); err != nil || !bytes.Equal(content, response) {
+				t.Fatalf("the response was truncated to %d bytes: %v", len(content), err)
+			}
+		})
+	}
+}
+
+func TestDatagramsDoNotHoldBackStreams(t *testing.T) {
+	var s sender
+	s.initServer(serverMaxSendWindow)
+	s.paceGap = time.Millisecond
+	now := time.Now()
+	emit := func([]byte) error { s.paceAccount(now); return nil }
+	for range 1000 {
+		if err := s.queue(streamFrame{kind: frameDatagram, id: 1, data: []byte("reply")}, true, 1400, now, emit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if wait := s.paceWait(now); wait > 0 {
+		t.Fatal("streams have to wait for ", wait)
+	}
+}
+
+// stuckConn blocks writes until it is closed, without support for deadlines.
+type stuckConn struct {
+	net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *stuckConn) Write([]byte) (int, error) { <-c.closed; return 0, net.ErrClosed }
+
+func (c *stuckConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+func TestClientCloseWithStuckPath(t *testing.T) {
+	_, dial := startTestSession(t, 0, ServerConfig{})
+	session := dial()
+	client := &Client{
+		paths: []net.Conn{&stuckConn{closed: make(chan struct{})}},
+		keys:  session.keys, done: make(chan struct{}), wake: make(chan struct{}),
+	}
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		client.Close()
+	}()
+	receiveOne(t, "Close", closed)
 }
 
 func TestServerSessionLifetime(t *testing.T) {
@@ -258,4 +384,14 @@ func TestServerEvictsIdleSession(t *testing.T) {
 	if n := srv.numSess.Load(); n != 1 {
 		t.Fatal("unexpected session count: ", n)
 	}
+}
+
+func TestServerEvictsHalfOpenSession(t *testing.T) {
+	srv, dial := startTestSession(t, 0, ServerConfig{MaxSessions: 1})
+	now := time.Now()
+	stale := newServerSession(srv, 1, 0, testUDPDestination, now.Add(-2*serverEvictHandshake))
+	srv.sessions.Store(stale.id, stale)
+	srv.numSess.Add(1)
+	dial()
+	receiveOne(t, "eviction", stale.done)
 }
