@@ -3,7 +3,6 @@ package dashboardstore
 import (
 	"context"
 	stdjson "encoding/json"
-	"errors"
 	"os"
 	"sort"
 	"strconv"
@@ -140,22 +139,15 @@ func MergeProfiles(ctx context.Context, options *option.Options) error {
 }
 
 func loadStore(ctx context.Context, dataPath string) (storedStore, error) {
-	content, err := filemanager.ReadFile(ctx, dataPath)
-	if errors.Is(err, os.ErrNotExist) {
-		content, err = filemanager.ReadFile(ctx, dataPath+".bak")
-		if errors.Is(err, os.ErrNotExist) {
-			return storedStore{}, nil
+	stored, _, err := Load(ctx, dataPath, func(content []byte) (storedStore, error) {
+		if err := CheckVersion(content); err != nil {
+			return storedStore{}, err
 		}
-	}
-	if err != nil {
-		return storedStore{}, E.Cause(err, "read dashboard data")
-	}
-	var stored storedStore
-	if err = stdjson.Unmarshal(content, &stored); err != nil {
-		return storedStore{}, E.Cause(err, "decode dashboard data")
-	}
-	if stored.Version != 1 && stored.Version != 2 && stored.Version != 3 && stored.Version != 4 && stored.Version != 5 && stored.Version != StoreVersion {
-		return storedStore{}, E.New("unsupported dashboard data version: ", stored.Version)
-	}
-	return stored, nil
+		var stored storedStore
+		if err := stdjson.Unmarshal(content, &stored); err != nil {
+			return storedStore{}, E.Cause(err, "decode dashboard data")
+		}
+		return stored, nil
+	})
+	return stored, err
 }

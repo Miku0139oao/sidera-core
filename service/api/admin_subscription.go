@@ -344,8 +344,11 @@ func subscriptionLink(ctx context.Context, tag string, profile *adminServerStore
 		if user.Flow != "" {
 			query.Set("flow", user.Flow)
 		}
+		// REALITY clients cannot fall back to the address of the server.
 		if profile.Advertise.TLSServerName != "" {
 			query.Set("sni", profile.Advertise.TLSServerName)
+		} else if config.TLS.ServerName != "" {
+			query.Set("sni", config.TLS.ServerName)
 		}
 		if len(shortIDs) > 0 {
 			query.Set("sid", shortIDs[0])

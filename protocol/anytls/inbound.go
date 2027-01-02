@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -399,6 +400,12 @@ func anyTLSGoroutineID() uint64 {
 	return id
 }
 
+func (h *Inbound) hasUser(name string) bool {
+	h.serviceAccess.RLock()
+	defer h.serviceAccess.RUnlock()
+	return slices.ContainsFunc(h.users, func(user adapter.ManagedUser) bool { return user.Name == name })
+}
+
 type inboundHandler Inbound
 
 func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
@@ -424,6 +431,12 @@ func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, sou
 	metadata.Source = source
 	metadata.Destination = destination.Unwrap()
 	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
+		// Sessions outlive user updates, as they keep the service they started with.
+		if !inbound.hasUser(userName) {
+			h.logger.ErrorContext(ctx, "process connection from ", source, ": user no longer exists")
+			N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+			return
+		}
 		metadata.User = userName
 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 	} else {

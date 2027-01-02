@@ -11,6 +11,7 @@ import (
 
 	C "github.com/Miku0139oao/sidera-core/constant"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 
 	"github.com/pires/go-proxyproto"
 )
@@ -112,6 +113,11 @@ func (c *proxyProtocolConn) Read(p []byte) (int, error) {
 
 func (c *proxyProtocolConn) Close() error {
 	return c.Conn.Close()
+}
+
+// CloseWrite keeps half-closing available through the wrapper.
+func (c *proxyProtocolConn) CloseWrite() error {
+	return N.CloseWrite(c.Conn)
 }
 
 func (c *proxyProtocolConn) LocalAddr() net.Addr {

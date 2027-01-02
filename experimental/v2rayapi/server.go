@@ -145,6 +145,10 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) StatsService() adapter.ConnectionTracker {
+	if s.statsService == nil {
+		// Do not wrap the nil pointer in a non-nil interface.
+		return nil
+	}
 	return s.statsService
 }
 

@@ -439,54 +439,29 @@ func (a *adminAPI) addRuntime(tag string, inboundType string, kind string, candi
 }
 
 func (a *adminAPI) loadStore() error {
-	type candidate struct {
-		path  string
-		store adminStore
-		found bool
-		valid bool
-		err   error
-	}
-	candidates := []candidate{{path: a.dataPath}, {path: a.dataPath + ".bak"}}
 	now := time.Now().UnixMilli()
-	for index := range candidates {
-		content, err := filemanager.ReadFile(a.ctx, candidates[index].path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		candidates[index].found = true
-		if err == nil {
-			candidates[index].store, err = decodeAdminStore(content, now)
-			candidates[index].valid = err == nil
-		}
-		candidates[index].err = err
+	stored, source, err := dashboardstore.Load(a.ctx, a.dataPath, func(content []byte) (adminStore, error) {
+		return decodeAdminStore(content, now)
+	})
+	if err != nil {
+		return err
 	}
-	if candidates[0].valid {
-		a.store = candidates[0].store
+	if source == dashboardstore.SourceNone {
 		return nil
 	}
-	if candidates[1].valid {
-		a.store = candidates[1].store
+	a.store = stored
+	if source == dashboardstore.SourceBackup {
 		if a.logger != nil {
 			a.logger.Warn("dashboard: recovered data from backup after primary store failed")
 		}
-		return nil
 	}
-	var result error
-	found := false
-	for _, candidate := range candidates {
-		if !candidate.found {
-			continue
-		}
-		found = true
-		result = errors.Join(result, E.Cause(candidate.err, "load dashboard data at ", candidate.path))
-	}
-	if !found {
-		return nil
-	}
-	return result
+	return nil
 }
 
 func decodeAdminStore(content []byte, now int64) (adminStore, error) {
+	if err := dashboardstore.CheckVersion(content); err != nil {
+		return adminStore{}, err
+	}
 	var stored adminStore
 	if err := json.Unmarshal(content, &stored); err != nil {
 		return adminStore{}, E.Cause(err, "decode dashboard data")
@@ -494,9 +469,6 @@ func decodeAdminStore(content []byte, now int64) (adminStore, error) {
 	sourceVersion := stored.Version
 	if sourceVersion == 1 || sourceVersion == 2 || sourceVersion == 3 || sourceVersion == 4 {
 		stored.Settings = defaultAdminSettings()
-	}
-	if sourceVersion < 1 || sourceVersion > adminStoreVersion {
-		return adminStore{}, E.New("unsupported dashboard data version: ", stored.Version)
 	}
 	stored.Version = adminStoreVersion
 	if stored.Accounts == nil {
@@ -1285,16 +1257,21 @@ func (a *adminAPI) renewExpiredAccounts(now int64) error {
 }
 
 func (a *adminAPI) reconcile() error {
+	// Traffic of connections closed from here on is queued until the mutation is
+	// unlocked, so it cannot be counted both as active and as stored usage.
+	a.mutation.Lock()
+	defer a.unlockMutation()
+	a.flushPendingTrafficLocked()
 	now := time.Now().UnixMilli()
 	usage := a.activeUsage()
 	a.storeAccess.RLock()
 	accountUsage := a.accountUsageLocked(usage)
 	a.storeAccess.RUnlock()
-	if err := a.applyAllWithUsage(false, now, usage, accountUsage); err != nil {
-		return err
-	}
+	// An inbound that cannot be updated must not keep the connections of blocked
+	// users alive.
+	applyErr := a.applyAllWithUsage(false, now, usage, accountUsage)
 	if a.traffic == nil {
-		return nil
+		return applyErr
 	}
 	connections := a.traffic.Connections()
 	a.trafficAccess.Lock()
@@ -1323,7 +1300,7 @@ func (a *adminAPI) reconcile() error {
 			_ = connection.Close()
 		}
 	}
-	return nil
+	return applyErr
 }
 
 func (a *adminAPI) userConnectionAllowedLocked(inboundTag string, userName string, userID string, sourceIP string, now int64, usage map[string]adminUsage) bool {
@@ -1500,15 +1477,16 @@ func (a *adminAPI) applyAll(force bool) error {
 }
 
 func (a *adminAPI) applyAllWithUsage(force bool, now int64, active map[string]adminUsage, accountUsage map[string]adminUsage) error {
+	var result error
 	for tag, runtimeInbound := range a.runtimes {
 		if runtimeInbound.Manager == nil {
 			continue
 		}
 		if err := a.applyInboundWithUsage(tag, force, now, active, accountUsage); err != nil {
-			return E.Cause(err, "update inbound ", tag)
+			result = errors.Join(result, E.Cause(err, "update inbound ", tag))
 		}
 	}
-	return nil
+	return result
 }
 
 func (a *adminAPI) applyInbound(tag string, force bool) error {
@@ -1617,7 +1595,10 @@ func (a *adminAPI) activeUsage() map[string]adminUsage {
 		if metadata.Metadata.User == "" {
 			continue
 		}
-		baseline := a.trafficBaselines[metadata.ID]
+		baseline, tracked := a.activeTrafficBaselineLocked(metadata.ID)
+		if !tracked {
+			continue
+		}
 		if baseline.UserID == "" {
 			if identities != nil {
 				identity := identities[adminUserKey(metadata.Metadata.Inbound, metadata.Metadata.User)]
@@ -1663,6 +1644,14 @@ func (a *adminAPI) activeUsage() map[string]adminUsage {
 	return result
 }
 
+// activeTrafficBaselineLocked returns false for a connection that was closed
+// after the caller listed the connections. Its traffic has already been handed
+// over by the close hook, which also removed the baseline.
+func (a *adminAPI) activeTrafficBaselineLocked(identifier uuid.UUID) (adminTrafficBaseline, bool) {
+	baseline, loaded := a.trafficBaselines[identifier]
+	return baseline, loaded || a.traffic.Connection(identifier) != nil
+}
+
 func (a *adminAPI) managedUserName(tag string, userID string) string {
 	a.storeAccess.RLock()
 	defer a.storeAccess.RUnlock()
@@ -1695,15 +1684,26 @@ func (a *adminAPI) baselineUserTrafficForIdentityLocked(tag string, userName str
 	}
 	var settledUpload, settledDownload int64
 	for _, metadata := range a.traffic.Connections() {
-		if metadata.Metadata.Inbound != tag || metadata.Metadata.User != userName {
+		if metadata.Metadata.Inbound != tag {
 			continue
 		}
-		baseline := a.trafficBaselines[metadata.ID]
+		baseline, tracked := a.activeTrafficBaselineLocked(metadata.ID)
+		if !tracked {
+			continue
+		}
+		// Connections keep the name the user had when they were opened.
+		if baseline.UserID != "" && userID != "" {
+			if baseline.UserID != userID {
+				continue
+			}
+		} else if metadata.Metadata.User != userName {
+			continue
+		}
 		currentUpload := metadata.Upload.Load()
 		currentDownload := metadata.Download.Load()
 		if settle {
-			settledUpload += max(currentUpload-baseline.Upload, 0)
-			settledDownload += max(currentDownload-baseline.Download, 0)
+			settledUpload = saturatingAdminTrafficAdd(settledUpload, currentUpload-baseline.Upload)
+			settledDownload = saturatingAdminTrafficAdd(settledDownload, currentDownload-baseline.Download)
 		}
 		a.trafficBaselines[metadata.ID] = adminTrafficBaseline{
 			Upload: currentUpload, Download: currentDownload, UserID: userID, Generation: generation,
@@ -1715,7 +1715,7 @@ func (a *adminAPI) baselineUserTrafficForIdentityLocked(tag string, userName str
 	a.storeAccess.Lock()
 	if record := a.store.Inbounds[tag]; record != nil {
 		for _, user := range record.Users {
-			if user.Name == userName {
+			if userID != "" && user.ID == userID || userID == "" && user.Name == userName {
 				user.UploadBytes = saturatingAdminTrafficAdd(user.UploadBytes, settledUpload)
 				user.DownloadBytes = saturatingAdminTrafficAdd(user.DownloadBytes, settledDownload)
 				user.UpdatedAt = time.Now().UnixMilli()
@@ -1742,8 +1742,10 @@ func (a *adminAPI) snapshotActiveTraffic() {
 			continue
 		}
 		baseline := a.trafficBaselines[metadata.ID]
-		upload := max(metadata.Upload.Load()-baseline.Upload, 0)
-		download := max(metadata.Download.Load()-baseline.Download, 0)
+		currentUpload := metadata.Upload.Load()
+		currentDownload := metadata.Download.Load()
+		upload := max(currentUpload-baseline.Upload, 0)
+		download := max(currentDownload-baseline.Download, 0)
 		record := a.store.Inbounds[metadata.Metadata.Inbound]
 		if record == nil {
 			continue
@@ -1767,7 +1769,7 @@ func (a *adminAPI) snapshotActiveTraffic() {
 			}
 		}
 		a.trafficBaselines[metadata.ID] = adminTrafficBaseline{
-			Upload: metadata.Upload.Load(), Download: metadata.Download.Load(),
+			Upload: currentUpload, Download: currentDownload,
 			UserID: baseline.UserID, Generation: baseline.Generation,
 		}
 	}
@@ -1818,6 +1820,7 @@ func (a *adminAPI) ServeHTTP(writer http.ResponseWriter, request *http.Request) 
 	a.handlerAccess.Lock()
 	if a.closing {
 		a.handlerAccess.Unlock()
+		writer.Header().Set("Connection", "close")
 		writeAdminError(writer, http.StatusServiceUnavailable, "管理服務正在關閉")
 		return
 	}
@@ -2091,7 +2094,16 @@ func makeAdminAccountView(account *adminAccount, usage adminUsage) adminAccountV
 }
 
 func (a *adminAPI) getUser(writer http.ResponseWriter, request *http.Request) {
-	id := chi.URLParam(request, "id")
+	id := requestURLParam(request, "id")
+	view, found := a.userView(id)
+	if !found {
+		writeAdminError(writer, http.StatusNotFound, "找不到用戶")
+		return
+	}
+	writeAdminJSON(writer, http.StatusOK, view)
+}
+
+func (a *adminAPI) userView(id string) (adminUserView, bool) {
 	active := a.activeUsage()
 	a.storeAccess.RLock()
 	defer a.storeAccess.RUnlock()
@@ -2103,12 +2115,11 @@ func (a *adminAPI) getUser(writer http.ResponseWriter, request *http.Request) {
 			if user.ID == id {
 				view := makeAdminUserView(user, record, active[adminUserKey(tag, user.Name)], true)
 				view.SubscriptionURL = a.subscriptionURLLocked(user.Name, active)
-				writeAdminJSON(writer, http.StatusOK, view)
-				return
+				return view, true
 			}
 		}
 	}
-	writeAdminError(writer, http.StatusNotFound, "找不到用戶")
+	return adminUserView{}, false
 }
 
 func makeAdminUserView(user *adminUser, record *adminInboundStore, usage adminUsage, includeCredentials bool) adminUserView {
@@ -2202,7 +2213,7 @@ func (a *adminAPI) createUser(writer http.ResponseWriter, request *http.Request)
 }
 
 func (a *adminAPI) updateUser(writer http.ResponseWriter, request *http.Request) {
-	id := chi.URLParam(request, "id")
+	id := requestURLParam(request, "id")
 	var input adminUserInput
 	if err := decodeAdminJSON(writer, request, &input); err != nil {
 		return
@@ -2273,6 +2284,7 @@ func (a *adminAPI) updateUser(writer http.ResponseWriter, request *http.Request)
 		a.trafficAccess.Unlock()
 	}
 	var updated adminUser
+	previousState := a.accountState()
 	previous, err := a.mutateInbound(tag, normalized.Revision, true, func(record *adminInboundStore) error {
 		for index, user := range record.Users {
 			if user.ID == id {
@@ -2305,7 +2317,12 @@ func (a *adminAPI) updateUser(writer http.ResponseWriter, request *http.Request)
 		writeAdminError(writer, http.StatusConflict, err.Error())
 		return
 	}
-	if err = a.commitMutation(tag, previous); err != nil {
+	if normalized.Name != current.Name {
+		a.storeAccess.Lock()
+		a.renameSubscriptionLocked(current.Name, normalized.Name)
+		a.storeAccess.Unlock()
+	}
+	if err = a.commitMutationFrom(tag, previous, previousState); err != nil {
 		writeAdminError(writer, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -2316,7 +2333,7 @@ func (a *adminAPI) updateUser(writer http.ResponseWriter, request *http.Request)
 }
 
 func (a *adminAPI) deleteUser(writer http.ResponseWriter, request *http.Request) {
-	id := chi.URLParam(request, "id")
+	id := requestURLParam(request, "id")
 	expectedRevision, err := requestedAdminRevision(request)
 	if err != nil {
 		writeAdminError(writer, http.StatusBadRequest, err.Error())
@@ -2362,7 +2379,7 @@ func (a *adminAPI) deleteUser(writer http.ResponseWriter, request *http.Request)
 }
 
 func (a *adminAPI) resetUserTraffic(writer http.ResponseWriter, request *http.Request) {
-	id := chi.URLParam(request, "id")
+	id := requestURLParam(request, "id")
 	a.mutation.Lock()
 	defer a.unlockMutation()
 	tag, current := a.findUser(id)
@@ -2452,34 +2469,76 @@ func requestedAdminRevision(request *http.Request) (int64, error) {
 	return revision, nil
 }
 
-func (a *adminAPI) commitMutation(tag string, previous *adminInboundStore) error {
+// adminAccountState holds everything besides the inbound that is keyed by user
+// and may change together with it.
+type adminAccountState struct {
+	accounts              map[string]*adminAccount
+	subscriptions         map[string]string
+	externalSubscriptions map[string]string
+}
+
+func (a *adminAPI) accountState() adminAccountState {
 	a.storeAccess.RLock()
-	previousAccounts := cloneAdminAccounts(a.store.Accounts)
-	previousSubscriptions := maps.Clone(a.store.Subscriptions)
-	previousExternalSubscriptions := maps.Clone(a.store.ExternalSubscriptions)
-	a.storeAccess.RUnlock()
+	defer a.storeAccess.RUnlock()
+	return adminAccountState{
+		accounts:              cloneAdminAccounts(a.store.Accounts),
+		subscriptions:         maps.Clone(a.store.Subscriptions),
+		externalSubscriptions: maps.Clone(a.store.ExternalSubscriptions),
+	}
+}
+
+// renameSubscriptionLocked keeps the subscription URLs of a renamed user valid,
+// unless the old name is still in use on another inbound.
+func (a *adminAPI) renameSubscriptionLocked(oldName string, newName string) {
+	for _, record := range a.store.Inbounds {
+		if record == nil {
+			continue
+		}
+		for _, user := range record.Users {
+			if user.Name == oldName {
+				return
+			}
+		}
+	}
+	for _, subscriptions := range []map[string]string{a.store.Subscriptions, a.store.ExternalSubscriptions} {
+		subscription, loaded := subscriptions[oldName]
+		if !loaded {
+			continue
+		}
+		delete(subscriptions, oldName)
+		if subscriptions[newName] == "" {
+			subscriptions[newName] = subscription
+		}
+	}
+}
+
+func (a *adminAPI) commitMutation(tag string, previous *adminInboundStore) error {
+	return a.commitMutationFrom(tag, previous, a.accountState())
+}
+
+func (a *adminAPI) commitMutationFrom(tag string, previous *adminInboundStore, previousState adminAccountState) error {
 	if err := a.applyInbound(tag, true); err != nil {
-		rollbackErr := a.rollbackMutation(tag, previous, previousAccounts, previousSubscriptions, previousExternalSubscriptions, false)
+		rollbackErr := a.rollbackMutation(tag, previous, previousState, false)
 		return errors.Join(E.Cause(err, "更新核心用戶失敗"), rollbackErr)
 	}
 	if err := a.saveStore(); err != nil {
-		rollbackErr := a.rollbackMutation(tag, previous, previousAccounts, previousSubscriptions, previousExternalSubscriptions, true)
+		rollbackErr := a.rollbackMutation(tag, previous, previousState, true)
 		return errors.Join(E.Cause(err, "儲存用戶資料失敗"), rollbackErr)
 	}
 	// Persistence can reassign accounts after a legacy single-user rename.
 	if err := a.applyInbound(tag, true); err != nil {
-		rollbackErr := a.rollbackMutation(tag, previous, previousAccounts, previousSubscriptions, previousExternalSubscriptions, true)
+		rollbackErr := a.rollbackMutation(tag, previous, previousState, true)
 		return errors.Join(E.Cause(err, "更新核心帳戶政策失敗"), rollbackErr)
 	}
 	return nil
 }
 
-func (a *adminAPI) rollbackMutation(tag string, previous *adminInboundStore, accounts map[string]*adminAccount, subscriptions map[string]string, externalSubscriptions map[string]string, persist bool) error {
+func (a *adminAPI) rollbackMutation(tag string, previous *adminInboundStore, previousState adminAccountState, persist bool) error {
 	a.storeAccess.Lock()
 	a.store.Inbounds[tag] = previous
-	a.store.Accounts = accounts
-	a.store.Subscriptions = subscriptions
-	a.store.ExternalSubscriptions = externalSubscriptions
+	a.store.Accounts = previousState.accounts
+	a.store.Subscriptions = previousState.subscriptions
+	a.store.ExternalSubscriptions = previousState.externalSubscriptions
 	a.storeAccess.Unlock()
 	applyErr := a.applyInbound(tag, true)
 	var saveErr error
@@ -2700,7 +2759,7 @@ func (a *adminAPI) closeConnection(writer http.ResponseWriter, request *http.Req
 		writeAdminError(writer, http.StatusNotFound, "找不到連線")
 		return
 	}
-	id, err := uuid.FromString(chi.URLParam(request, "id"))
+	id, err := uuid.FromString(requestURLParam(request, "id"))
 	if err != nil {
 		writeAdminError(writer, http.StatusBadRequest, "連線 ID 格式不正確")
 		return
@@ -2883,6 +2942,20 @@ func (a *adminAPI) runStateSaveBarrier(stage string) error {
 		return nil
 	}
 	return a.stateSaveBarrier(stage)
+}
+
+// requestURLParam returns a decoded path parameter. The router matches against
+// the escaped path if the client escaped more characters than necessary.
+func requestURLParam(request *http.Request, key string) string {
+	value := chi.URLParam(request, key)
+	if request.URL.RawPath == "" {
+		return value
+	}
+	decoded, err := url.PathUnescape(value)
+	if err != nil {
+		return value
+	}
+	return decoded
 }
 
 func decodeAdminJSON(writer http.ResponseWriter, request *http.Request, value any) error {

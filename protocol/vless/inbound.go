@@ -4,11 +4,11 @@ import (
 	"context"
 	"net"
 	"os"
-	"sync"
-	"time"
+	"sync/atomic"
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/adapter/inbound"
+	"github.com/Miku0139oao/sidera-core/common/handshakelock"
 	"github.com/Miku0139oao/sidera-core/common/listener"
 	"github.com/Miku0139oao/sidera-core/common/mux"
 	"github.com/Miku0139oao/sidera-core/common/tls"
@@ -24,6 +24,7 @@ import (
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
+	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -44,37 +45,56 @@ type Inbound struct {
 	router     adapter.ConnectionRouterEx
 	logger     logger.ContextLogger
 	listener   *listener.Listener
-	service    *vless.Service[string]
 	decryption *xrayencryption.ServerInstance
 	tlsConfig  tls.ServerConfig
 	transport  adapter.V2RayServerTransport
-
-	serviceAccess sync.RWMutex
-	usersAccess   sync.RWMutex
-	users         map[string]option.VLESSUser
-	managedUsers  []adapter.ManagedUser
+	state      atomic.Pointer[inboundState]
 }
 
-func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSInboundOptions) (adapter.Inbound, error) {
+// inboundState is immutable. Updating users replaces it as a whole, so neither
+// handshakes nor long-lived multiplexed connections can block an update.
+type inboundState struct {
+	service      *vless.Service[string]
+	users        map[string]inboundUser
+	managedUsers []adapter.ManagedUser
+}
+
+type inboundUser struct {
+	name        string
+	displayName string
+}
+
+// newInboundUser never falls back to the credential as the display name, as it
+// would leak into the logs.
+func newInboundUser(name string, index int) inboundUser {
+	if name == "" {
+		return inboundUser{displayName: F.ToString(index)}
+	}
+	return inboundUser{name: name, displayName: name}
+}
+
+func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSInboundOptions) (_ adapter.Inbound, err error) {
 	inbound := &Inbound{
 		Adapter: inbound.NewAdapter(C.TypeVLESS, tag),
 		ctx:     ctx,
 		router:  uot.NewRouter(router, logger),
 		logger:  logger,
 	}
-	var err error
 	if options.Decryption != "" {
 		inbound.decryption, err = xrayencryption.ParseDecryption(options.Decryption)
 		if err != nil {
 			return nil, E.Cause(err, "create VLESS decryption")
 		}
+		defer func() {
+			if err != nil {
+				_ = inbound.decryption.Close()
+			}
+		}()
 	}
 	inbound.router, err = mux.NewRouterWithOptions(inbound.router, logger, common.PtrValueOrDefault(options.Multiplex))
 	if err != nil {
 		return nil, err
 	}
-	service := vless.NewService[string](logger, adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx))
-	inbound.service = service
 	managedUsers := make([]adapter.ManagedUser, len(options.Users))
 	for index, user := range options.Users {
 		managedUsers[index] = adapter.ManagedUser{Name: user.Name, UUID: user.UUID, Flow: user.Flow}
@@ -122,16 +142,14 @@ func (h *Inbound) ManagedUserSchema() adapter.ManagedUserSchema {
 }
 
 func (h *Inbound) ManagedUsers() []adapter.ManagedUser {
-	h.usersAccess.RLock()
-	defer h.usersAccess.RUnlock()
-	return append([]adapter.ManagedUser(nil), h.managedUsers...)
+	return append([]adapter.ManagedUser(nil), h.state.Load().managedUsers...)
 }
 
 func (h *Inbound) UpdateManagedUsers(users []adapter.ManagedUser) error {
 	userList := make([]string, len(users))
 	uuidList := make([]string, len(users))
 	flowList := make([]string, len(users))
-	userMap := make(map[string]option.VLESSUser, len(users))
+	userMap := make(map[string]inboundUser, len(users))
 	managedUsers := make([]adapter.ManagedUser, len(users))
 	for index, user := range users {
 		if user.UUID == "" {
@@ -140,29 +158,32 @@ func (h *Inbound) UpdateManagedUsers(users []adapter.ManagedUser) error {
 		if h.decryption != nil && user.Flow == vless.FlowVision && !xrayEncryptionVisionSupported() {
 			return E.New("VLESS encryption with Vision requires the badlinkname build tag")
 		}
-		protocolUser := option.VLESSUser{Name: user.Name, UUID: user.UUID, Flow: user.Flow}
 		userList[index] = user.UUID
 		uuidList[index] = user.UUID
 		flowList[index] = user.Flow
-		userMap[user.UUID] = protocolUser
+		userMap[user.UUID] = newInboundUser(user.Name, index)
 		managedUsers[index] = adapter.ManagedUser{Name: user.Name, UUID: user.UUID, Flow: user.Flow}
 	}
 
-	h.serviceAccess.Lock()
-	h.usersAccess.Lock()
-	h.service.UpdateUsers(userList, uuidList, flowList)
-	h.users = userMap
-	h.managedUsers = managedUsers
-	h.usersAccess.Unlock()
-	h.serviceAccess.Unlock()
+	service := vless.NewService[string](h.logger, adapter.NewUpstreamContextHandler(h.newConnectionEx, h.newPacketConnectionEx))
+	service.UpdateUsers(userList, uuidList, flowList)
+	h.state.Store(&inboundState{
+		service:      service,
+		users:        userMap,
+		managedUsers: managedUsers,
+	})
 	return nil
 }
 
-func (h *Inbound) userName(userID string) string {
-	h.usersAccess.RLock()
-	user := h.users[userID]
-	h.usersAccess.RUnlock()
-	return user.Name
+// userFromContext looks the user up in the current state, so that connections
+// multiplexed by a user that has been removed are rejected.
+func (h *Inbound) userFromContext(ctx context.Context) (inboundUser, bool) {
+	userID, loaded := auth.UserFromContext[string](ctx)
+	if !loaded {
+		return inboundUser{}, false
+	}
+	user, loaded := h.state.Load().users[userID]
+	return user, loaded
 }
 
 func (h *Inbound) Start(stage adapter.StartStage) error {
@@ -207,7 +228,6 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 
 func (h *Inbound) Close() error {
 	return common.Close(
-		h.service,
 		common.PtrOrNil(h.decryption),
 		h.listener,
 		h.tlsConfig,
@@ -236,73 +256,53 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		}
 		conn = decryptedConn
 	}
-	if err := conn.SetReadDeadline(time.Now().Add(C.TCPTimeout)); err != nil && !E.IsClosed(err) {
+	ctx, err := handshakelock.ContextWithReadDeadline(ctx, conn, C.TCPTimeout)
+	if err != nil && !E.IsClosed(err) {
 		h.logger.DebugContext(ctx, "set handshake read deadline: ", err)
 	}
-	guard := &vlessReadGuard{release: h.serviceAccess.RUnlock}
-	ctx = context.WithValue(ctx, vlessReadGuardKey{}, guard)
-	h.serviceAccess.RLock()
-	err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
-	guard.Release()
+	err = h.state.Load().service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
 	}
 }
 
-type vlessReadGuardKey struct{}
-
-type vlessReadGuard struct {
-	once    sync.Once
-	release func()
-}
-
-func (g *vlessReadGuard) Release() {
-	g.once.Do(g.release)
-}
-
 func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	if guard, ok := ctx.Value(vlessReadGuardKey{}).(*vlessReadGuard); ok {
-		guard.Release()
-	}
-	_ = conn.SetReadDeadline(time.Time{})
+	handshakelock.ClearReadDeadline(ctx)
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	userID, loaded := auth.UserFromContext[string](ctx)
+	user, loaded := h.userFromContext(ctx)
 	if !loaded {
+		h.logger.ErrorContext(ctx, "process connection from ", metadata.Source, ": user no longer exists")
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
-	user := h.userName(userID)
-	if user == "" {
-		user = userID
-	} else {
-		metadata.User = user
+	if user.name != "" {
+		metadata.User = user.name
 	}
-	h.logger.InfoContext(ctx, "[", user, "] inbound connection to ", metadata.Destination)
+	h.logger.InfoContext(ctx, "[", user.displayName, "] inbound connection to ", metadata.Destination)
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
 func (h *Inbound) newPacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	handshakelock.ClearReadDeadline(ctx)
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	userID, loaded := auth.UserFromContext[string](ctx)
+	user, loaded := h.userFromContext(ctx)
 	if !loaded {
+		h.logger.ErrorContext(ctx, "process connection from ", metadata.Source, ": user no longer exists")
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
-	user := h.userName(userID)
-	if user == "" {
-		user = userID
-	} else {
-		metadata.User = user
+	if user.name != "" {
+		metadata.User = user.name
 	}
 	if metadata.Destination.Fqdn == packetaddr.SeqPacketMagicAddress {
 		metadata.Destination = M.Socksaddr{}
 		conn = packetaddr.NewConn(bufio.NewNetPacketConn(conn), metadata.Destination)
-		h.logger.InfoContext(ctx, "[", user, "] inbound packet addr connection")
+		h.logger.InfoContext(ctx, "[", user.displayName, "] inbound packet addr connection")
 	} else {
-		h.logger.InfoContext(ctx, "[", user, "] inbound packet connection to ", metadata.Destination)
+		h.logger.InfoContext(ctx, "[", user.displayName, "] inbound packet connection to ", metadata.Destination)
 	}
 	h.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }

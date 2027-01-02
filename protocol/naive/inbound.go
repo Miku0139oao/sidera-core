@@ -68,10 +68,6 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	for index, user := range options.Users {
 		users[index] = adapter.ManagedUser{Name: user.Username, Password: user.Password}
 	}
-	userState, err := newUserState(users)
-	if err != nil {
-		return nil, err
-	}
 	inbound := &Inbound{
 		Adapter: inbound.NewAdapter(C.TypeNaive, tag),
 		ctx:     ctx,
@@ -85,7 +81,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		networkIsDefault: options.Network == "",
 		network:          options.Network.Build(),
 	}
-	inbound.userState.Store(userState)
+	inbound.userState.Store(newUserState(users))
 	if common.Contains(inbound.network, N.NetworkUDP) {
 		if options.TLS == nil || !options.TLS.Enabled {
 			return nil, E.New("TLS is required for QUIC server")
@@ -175,36 +171,25 @@ func (n *Inbound) ManagedUsers() []adapter.ManagedUser {
 }
 
 func (n *Inbound) UpdateManagedUsers(users []adapter.ManagedUser) error {
-	userState, err := newUserState(users)
+	err := adapter.ValidateManagedPasswordUsers(users)
 	if err != nil {
 		return err
 	}
-	n.userState.Store(userState)
+	n.userState.Store(newUserState(users))
 	return nil
 }
 
-func newUserState(users []adapter.ManagedUser) (*userState, error) {
-	names := make(map[string]struct{}, len(users))
+func newUserState(users []adapter.ManagedUser) *userState {
 	usersCopy := make([]adapter.ManagedUser, len(users))
 	authUsers := make([]auth.User, len(users))
 	for index, user := range users {
-		if user.Name == "" {
-			return nil, E.New("missing name for user[", index, "]")
-		}
-		if user.Password == "" {
-			return nil, E.New("missing password for user[", index, "]")
-		}
-		if _, exists := names[user.Name]; exists {
-			return nil, E.New("duplicate name for user[", index, "]: ", user.Name)
-		}
-		names[user.Name] = struct{}{}
 		usersCopy[index] = adapter.ManagedUser{Name: user.Name, Password: user.Password}
 		authUsers[index] = auth.User{Username: user.Name, Password: user.Password}
 	}
 	return &userState{
 		users:         usersCopy,
 		authenticator: auth.NewAuthenticator(authUsers),
-	}, nil
+	}
 }
 
 func (n *Inbound) ServeHTTP(writer http.ResponseWriter, request *http.Request) {

@@ -658,6 +658,10 @@ func (a *adminAPI) inspect3XUIDatabase(ctx context.Context, databasePath string,
 			report.addIssue("error", "unsupported_external_links", "clients/"+strconv.FormatInt(clientID, 10), "3x-ui 外部連結尚無可無損匯入的 Sidera 模型")
 			blockedAccounts[clientID] = true
 		}
+		if err = linkRows.Err(); err != nil {
+			_ = linkRows.Close()
+			return report, err
+		}
 		if err = linkRows.Close(); err != nil {
 			return report, err
 		}
@@ -703,6 +707,10 @@ func inspect3XUISchema(ctx context.Context, database *sql.DB, report *admin3XUII
 			return nil, err
 		}
 		tables[name] = true
+	}
+	if err = rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
 	}
 	if err = rows.Close(); err != nil {
 		return nil, err
@@ -931,6 +939,10 @@ func inspect3XUIClients(ctx context.Context, database *sql.DB, existingAccountNa
 		} else {
 			report.addIssue("warning", "orphan_traffic", "client_traffics/"+name, "流量紀錄沒有對應的 3x-ui client")
 		}
+	}
+	if err = trafficRows.Err(); err != nil {
+		_ = trafficRows.Close()
+		return nil, nil, err
 	}
 	if err = trafficRows.Close(); err != nil {
 		return nil, nil, err

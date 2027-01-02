@@ -288,8 +288,7 @@ func TestAuthenticatedInboundUsesContextUser(t *testing.T) {
 		router: router,
 		logger: logger.NOP(),
 	}
-	state, err := newUserState([]adapter.ManagedUser{{Name: "alice", Password: "secret"}})
-	require.NoError(t, err)
+	state := newUserState([]adapter.ManagedUser{{Name: "alice", Password: "secret"}})
 	inbound.userState.Store(state)
 	snapshot := state.authenticator
 	require.NoError(t, inbound.UpdateManagedUsers(nil))
@@ -305,8 +304,7 @@ func TestStreamUserPacketConnectionUsesSnapshot(t *testing.T) {
 		router: router,
 		logger: logger.NOP(),
 	}
-	state, err := newUserState([]adapter.ManagedUser{{Name: "alice", Password: "secret"}})
-	require.NoError(t, err)
+	state := newUserState([]adapter.ManagedUser{{Name: "alice", Password: "secret"}})
 	inbound.userState.Store(state)
 	snapshot := state.authenticator
 	require.NoError(t, inbound.UpdateManagedUsers(nil))

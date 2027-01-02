@@ -311,7 +311,29 @@
   function toQuotaGB(value) {
     const bytes = asNumber(value);
     if (!bytes) return "";
-    return String(Math.round((bytes / GIB) * 1000) / 1000);
+    const quotaGB = bytes / GIB;
+    // A tiny quota must not be shown as 0, which means unlimited.
+    return String(Math.round(quotaGB * 1000) / 1000 || Number(quotaGB.toPrecision(3)));
+  }
+
+  // The form shows rounded values. Keep the stored value unless the field was edited.
+  function parseQuota(input, original) {
+    if (input === "") return { value: 0 };
+    if (input === toQuotaGB(original)) return { value: asNumber(original) };
+    const quotaGB = Number(input);
+    if (!Number.isFinite(quotaGB) || quotaGB < 0) return { value: 0, error: "額度必須是 0 或正數。" };
+    const value = Math.round(quotaGB * GIB);
+    if (!Number.isSafeInteger(value)) return { value: 0, error: "額度過大，請輸入較小的數值。" };
+    if (quotaGB > 0 && value === 0) return { value: 0, error: "額度過小；若不限制流量，請輸入 0。" };
+    return { value };
+  }
+
+  function parseExpiry(input, original) {
+    if (!input) return { value: 0 };
+    if (input === toDateTimeLocal(original)) return { value: Number(original) };
+    const value = new Date(input).getTime();
+    if (!Number.isFinite(value) || value < 0) return { value: 0, error: "到期時間格式不正確。" };
+    return { value };
   }
 
   function credentialLabel(value) {
@@ -401,6 +423,7 @@
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
     let response;
+    let responseText = "";
     try {
       response = await fetch(`${API_BASE}${path}`, {
         ...requestOptions,
@@ -409,31 +432,24 @@
         credentials: "same-origin",
         signal: controller.signal,
       });
+      if (response.status !== 204) responseText = await response.text();
     } catch (error) {
       const timedOut = error?.name === "AbortError";
+      const message = response ? "接收 Core 回應時連線中斷" : "無法連上 Core，請檢查網路與服務狀態";
       setOffline(true);
-      throw new APIError(timedOut ? "連線逾時，請確認 Core 是否可用" : "無法連上 Core，請檢查網路與服務狀態", 0, true);
+      throw new APIError(timedOut ? "連線逾時，請確認 Core 是否可用" : message, 0, true);
     } finally {
       window.clearTimeout(timeout);
     }
 
     setOffline(false);
     let payload = null;
-    let responseText = "";
     let invalidJSON = false;
-    if (response.status !== 204) {
+    if (responseText) {
       try {
-        responseText = await response.text();
+        payload = JSON.parse(responseText);
       } catch (_) {
-        setOffline(true);
-        throw new APIError("接收 Core 回應時連線中斷", 0, true);
-      }
-      if (responseText) {
-        try {
-          payload = JSON.parse(responseText);
-        } catch (_) {
-          invalidJSON = true;
-        }
+        invalidJSON = true;
       }
     }
 
@@ -825,7 +841,7 @@
         <section class="metrics-grid" aria-label="關鍵指標">
           ${metricCard({ iconName: "arrowUp", label: "上行總量", value: formatBytes(traffic.uplink_total), detail: `目前 ${formatRate(state.speed?.up)}`, tone: "primary-tone" })}
           ${metricCard({ iconName: "arrowDown", label: "下行總量", value: formatBytes(traffic.downlink_total), detail: `目前 ${formatRate(state.speed?.down)}`, tone: "success-tone" })}
-          ${metricCard({ iconName: "link", label: "活躍連線", value: formatInteger(traffic.active_connections), detail: "每 3 秒同步" })}
+          ${metricCard({ iconName: "link", label: "活躍連線", value: formatInteger(traffic.active_connections), detail: "每 5 秒同步" })}
           ${metricCard({ iconName: "users", label: "有效用戶", value: formatInteger(users.enabled), detail: `共 ${formatInteger(users.total)} 位用戶` })}
           ${metricCard({ iconName: "memory", label: "記憶體", value: formatBytes(platform.memory_bytes), detail: `${formatInteger(platform.goroutines)} 個 Goroutine` })}
           ${metricCard({ iconName: "clock", label: "運行時間", value: formatUptime(overview.uptime_seconds), detail: `啟動於 ${formatTime(overview.started_at)}` })}
@@ -1535,7 +1551,7 @@
         <div class="page-heading">
           <div>
             <h2>即時連線</h2>
-            <p>每 3 秒同步中的活動工作階段，可立即中止單一或全部連線。</p>
+            <p>每 5 秒同步中的活動工作階段，可立即中止單一或全部連線。</p>
           </div>
           <div class="page-actions">
             <button class="icon-button ${state.loading.connections ? "spin" : ""}" type="button" data-action="refresh-connections" aria-label="刷新連線" title="刷新連線" ${state.loading.connections ? "disabled" : ""}>${icon("refresh")}</button>
@@ -1554,7 +1570,7 @@
           <label><span class="sr-only">依網路類型篩選</span><select class="select-control" data-filter="connection-network"><option value="">所有網路</option>${networkOptions.map((value) => `<option value="${escapeHTML(value)}" ${state.filters.connectionNetwork === value ? "selected" : ""}>${escapeHTML(value).toUpperCase()}</option>`).join("")}</select></label>
         </section>
         <div class="filter-row">
-          <span class="chip success">${icon("activity")}每 3 秒自動更新</span>
+          <span class="chip success">${icon("activity")}每 5 秒自動更新</span>
           <span class="result-count" id="connection-result-count"></span>
         </div>
         <div id="connection-results"></div>
@@ -1845,7 +1861,7 @@
           <div>
             <span class="empty-illustration">${icon(filtered ? "search" : "activity", "icon-xl")}</span>
             <h3>${filtered ? "沒有符合條件的連線" : "目前沒有活躍連線"}</h3>
-            <p>${filtered ? "調整搜尋或篩選條件後再試一次。" : "新連線建立後會在三秒內顯示於此。"}</p>
+            <p>${filtered ? "調整搜尋或篩選條件後再試一次。" : "新連線建立後會在五秒內顯示於此。"}</p>
             ${filtered ? '<button class="button button-tonal" type="button" data-action="reset-connection-filters">清除篩選</button>' : ""}
           </div>
         </section>`;
@@ -1993,6 +2009,11 @@
     const managed = managedInbounds();
     if (!group && !managed.length) {
       showToast("目前沒有支援動態用戶管理的入站", "error");
+      return;
+    }
+    const missing = group?.memberships.find((user) => !inboundFor(user.inbound));
+    if (missing) {
+      showToast(`找不到入站「${missing.inbound}」，請重新整理後再試`, "error");
       return;
     }
     const memberships = group
@@ -2480,18 +2501,13 @@
     let accountMaxIPs = 0;
     let accountResetDays = 0;
     if (globalPolicy) {
-      if (draft.account_quota_gb !== "") {
-        const quotaGB = Number(draft.account_quota_gb);
-        if (!Number.isFinite(quotaGB) || quotaGB < 0) errors.account_quota_gb = "額度必須是 0 或正數。";
-        else {
-          accountQuotaBytes = Math.round(quotaGB * GIB);
-          if (!Number.isSafeInteger(accountQuotaBytes)) errors.account_quota_gb = "額度過大，請輸入較小的數值。";
-        }
-      }
-      if (draft.account_expires_at) {
-        accountExpiresAt = new Date(draft.account_expires_at).getTime();
-        if (!Number.isFinite(accountExpiresAt) || accountExpiresAt < 0) errors.account_expires_at = "到期時間格式不正確。";
-      }
+      const account = state.dialog.group?.account;
+      const quota = parseQuota(draft.account_quota_gb, account?.quota_bytes);
+      accountQuotaBytes = quota.value;
+      if (quota.error) errors.account_quota_gb = quota.error;
+      const expiry = parseExpiry(draft.account_expires_at, account?.expires_at);
+      accountExpiresAt = expiry.value;
+      if (expiry.error) errors.account_expires_at = expiry.error;
       accountMaxIPs = Number(draft.account_max_ips || 0);
       if (!Number.isSafeInteger(accountMaxIPs) || accountMaxIPs < 0 || accountMaxIPs > 65535) errors.account_max_ips = "來源 IP 上限必須是 0 至 65,535 的整數。";
       accountResetDays = Number(draft.account_reset_days || 0);
@@ -2514,19 +2530,18 @@
           errors[`password_${index}`] = `密碼必須是 ${inbound.password_bytes} bytes 的標準 Base64。`;
         }
       }
+      const original = membership.id ? state.dialog.group?.memberships.find((user) => user.id === membership.id) : undefined;
       let quotaBytes = 0;
-      if (!globalPolicy && inbound.traffic !== false && membership.quota_gb !== "") {
-        const quotaGB = Number(membership.quota_gb);
-        if (!Number.isFinite(quotaGB) || quotaGB < 0) errors[`quota_gb_${index}`] = "額度必須是 0 或正數。";
-        else {
-          quotaBytes = Math.round(quotaGB * GIB);
-          if (!Number.isSafeInteger(quotaBytes)) errors[`quota_gb_${index}`] = "額度過大，請輸入較小的數值。";
-        }
+      if (!globalPolicy && inbound.traffic !== false) {
+        const quota = parseQuota(membership.quota_gb, original?.quota_bytes);
+        quotaBytes = quota.value;
+        if (quota.error) errors[`quota_gb_${index}`] = quota.error;
       }
       let expiresAt = 0;
-      if (!globalPolicy && membership.expires_at) {
-        expiresAt = new Date(membership.expires_at).getTime();
-        if (!Number.isFinite(expiresAt) || expiresAt < 0) errors[`expires_at_${index}`] = "到期時間格式不正確。";
+      if (!globalPolicy) {
+        const expiry = parseExpiry(membership.expires_at, original?.expires_at);
+        expiresAt = expiry.value;
+        if (expiry.error) errors[`expires_at_${index}`] = expiry.error;
       }
       let alterID = 0;
       if (inbound.alter_id) {
@@ -3431,6 +3446,8 @@
       state.authenticated = false;
       clearToken();
       stopPolling();
+      closeDialog();
+      state.dialog = null;
       resetData();
       renderLogin("Token 已從這個分頁移除。", "info");
     }

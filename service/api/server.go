@@ -54,6 +54,7 @@ type Service struct {
 	grpcServer      *grpc.Server
 	httpServer      *http.Server
 	tcpListener     net.Listener
+	connections     *connectionTracker
 	dashboard       *dashboard
 	admin           *adminAPI
 	runtimeRollback func() error
@@ -160,6 +161,8 @@ func (s *Service) Start(stage adapter.StartStage) error {
 	if err != nil {
 		return err
 	}
+	s.connections = newConnectionTracker(tcpListener)
+	tcpListener = s.connections
 	if s.tlsConfig != nil {
 		tcpListener = aTLS.NewListener(tcpListener, s.tlsConfig)
 	}
@@ -223,6 +226,9 @@ func (s *Service) StopAdmission() error {
 		}
 		if s.httpServer != nil {
 			s.stopErr = errors.Join(s.stopErr, s.httpServer.Close())
+		}
+		if s.connections != nil {
+			s.connections.closeConnections()
 		}
 		if s.grpcServer != nil {
 			s.grpcServer.Stop()

@@ -9,6 +9,7 @@ import (
 
 	"github.com/Miku0139oao/sidera-core/adapter"
 	"github.com/Miku0139oao/sidera-core/adapter/inbound"
+	"github.com/Miku0139oao/sidera-core/common/handshakelock"
 	"github.com/Miku0139oao/sidera-core/common/listener"
 	"github.com/Miku0139oao/sidera-core/common/mux"
 	"github.com/Miku0139oao/sidera-core/common/tls"
@@ -23,6 +24,7 @@ import (
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
+	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -48,10 +50,39 @@ type Inbound struct {
 	tlsConfig tls.ServerConfig
 	transport adapter.V2RayServerTransport
 
+	// serviceAccess guards the user tables of the service. The service itself is
+	// kept across updates, as it owns the replay filter.
 	serviceAccess sync.RWMutex
+	serviceUsers  serviceUsers
 	usersAccess   sync.RWMutex
-	users         map[string]option.VMessUser
+	users         map[string]inboundUser
 	managedUsers  []adapter.ManagedUser
+	closeOnce     sync.Once
+	done          chan struct{}
+}
+
+type serviceUsers struct {
+	userList    []string
+	uuidList    []string
+	alterIDList []int
+}
+
+// legacyKeyUpdateInterval must be well below the two minutes for which the
+// service generates legacy keys in advance.
+const legacyKeyUpdateInterval = 30 * time.Second
+
+type inboundUser struct {
+	name        string
+	displayName string
+}
+
+// newInboundUser never falls back to the credential as the display name, as it
+// would leak into the logs.
+func newInboundUser(name string, index int) inboundUser {
+	if name == "" {
+		return inboundUser{displayName: F.ToString(index)}
+	}
+	return inboundUser{name: name, displayName: name}
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VMessInboundOptions) (adapter.Inbound, error) {
@@ -60,6 +91,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		ctx:     ctx,
 		router:  uot.NewRouter(router, logger),
 		logger:  logger,
+		done:    make(chan struct{}),
 	}
 	var err error
 	inbound.router, err = mux.NewRouterWithOptions(inbound.router, logger, common.PtrValueOrDefault(options.Multiplex))
@@ -122,26 +154,26 @@ func (h *Inbound) UpdateManagedUsers(users []adapter.ManagedUser) error {
 	userList := make([]string, len(users))
 	uuidList := make([]string, len(users))
 	alterIDList := make([]int, len(users))
-	userMap := make(map[string]option.VMessUser, len(users))
+	userMap := make(map[string]inboundUser, len(users))
 	managedUsers := make([]adapter.ManagedUser, len(users))
 	for index, user := range users {
 		if user.UUID == "" {
 			return E.New("missing uuid for user ", index)
 		}
-		protocolUser := option.VMessUser{Name: user.Name, UUID: user.UUID, AlterId: user.AlterID}
 		userList[index] = user.UUID
 		uuidList[index] = user.UUID
 		alterIDList[index] = user.AlterID
-		userMap[user.UUID] = protocolUser
+		userMap[user.UUID] = newInboundUser(user.Name, index)
 		managedUsers[index] = adapter.ManagedUser{Name: user.Name, UUID: user.UUID, AlterID: user.AlterID}
 	}
 
 	h.serviceAccess.Lock()
+	defer h.serviceAccess.Unlock()
 	err := h.service.UpdateUsers(userList, uuidList, alterIDList)
-	h.serviceAccess.Unlock()
 	if err != nil {
 		return err
 	}
+	h.serviceUsers = serviceUsers{userList: userList, uuidList: uuidList, alterIDList: alterIDList}
 	h.usersAccess.Lock()
 	h.users = userMap
 	h.managedUsers = managedUsers
@@ -149,27 +181,59 @@ func (h *Inbound) UpdateManagedUsers(users []adapter.ManagedUser) error {
 	return nil
 }
 
-func (h *Inbound) userName(userID string) string {
+// loopUpdateLegacyKeys replaces the updater of the service, which only runs if
+// legacy users exist when the service starts and is not synchronized with
+// connections or user updates.
+func (h *Inbound) loopUpdateLegacyKeys() {
+	ticker := time.NewTicker(legacyKeyUpdateInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.done:
+			return
+		case <-ticker.C:
+			h.updateLegacyKeys()
+		}
+	}
+}
+
+func (h *Inbound) updateLegacyKeys() {
+	h.serviceAccess.Lock()
+	defer h.serviceAccess.Unlock()
+	users := h.serviceUsers
+	if !common.Any(users.alterIDList, func(it int) bool { return it > 0 }) {
+		return
+	}
+	err := h.service.UpdateUsers(users.userList, users.uuidList, users.alterIDList)
+	if err != nil {
+		h.logger.Error(E.Cause(err, "update legacy VMess keys"))
+	}
+}
+
+// userFromContext looks the user up in the current users, so that connections
+// multiplexed by a user that has been removed are rejected.
+func (h *Inbound) userFromContext(ctx context.Context) (inboundUser, bool) {
+	userID, loaded := auth.UserFromContext[string](ctx)
+	if !loaded {
+		return inboundUser{}, false
+	}
 	h.usersAccess.RLock()
-	user := h.users[userID]
-	h.usersAccess.RUnlock()
-	return user.Name
+	defer h.usersAccess.RUnlock()
+	user, loaded := h.users[userID]
+	return user, loaded
 }
 
 func (h *Inbound) Start(stage adapter.StartStage) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
-	err := h.service.Start()
-	if err != nil {
-		return err
-	}
 	if h.tlsConfig != nil {
-		err = h.tlsConfig.Start()
+		err := h.tlsConfig.Start()
 		if err != nil {
 			return err
 		}
 	}
+	go h.loopUpdateLegacyKeys()
 	if h.transport == nil {
 		return h.listener.Start()
 	}
@@ -201,8 +265,10 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 }
 
 func (h *Inbound) Close() error {
+	h.closeOnce.Do(func() {
+		close(h.done)
+	})
 	return common.Close(
-		h.service,
 		h.listener,
 		h.tlsConfig,
 		h.transport,
@@ -219,73 +285,57 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		}
 		conn = tlsConn
 	}
-	if err := conn.SetReadDeadline(time.Now().Add(C.TCPTimeout)); err != nil && !E.IsClosed(err) {
+	ctx, err := handshakelock.ContextWithReadDeadline(ctx, conn, C.TCPTimeout)
+	if err != nil && !E.IsClosed(err) {
 		h.logger.DebugContext(ctx, "set handshake read deadline: ", err)
 	}
-	guard := &vmessReadGuard{release: h.serviceAccess.RUnlock}
-	ctx = context.WithValue(ctx, vmessReadGuardKey{}, guard)
-	h.serviceAccess.RLock()
-	err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
-	guard.Release()
+	handshakeConn := handshakelock.New(conn, &h.serviceAccess)
+	defer handshakeConn.Release()
+	err = h.service.NewConnection(handshakelock.ContextWithConn(adapter.WithContext(ctx, &metadata), handshakeConn), handshakeConn, metadata.Source, onClose)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
 	}
 }
 
-type vmessReadGuardKey struct{}
-
-type vmessReadGuard struct {
-	once    sync.Once
-	release func()
-}
-
-func (g *vmessReadGuard) Release() {
-	g.once.Do(g.release)
-}
-
 func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	if guard, ok := ctx.Value(vmessReadGuardKey{}).(*vmessReadGuard); ok {
-		guard.Release()
-	}
-	_ = conn.SetReadDeadline(time.Time{})
+	handshakelock.ClearReadDeadline(ctx)
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	userID, loaded := auth.UserFromContext[string](ctx)
+	handshakelock.ReleaseFromContext(ctx)
+	user, loaded := h.userFromContext(ctx)
 	if !loaded {
+		h.logger.ErrorContext(ctx, "process connection from ", metadata.Source, ": user no longer exists")
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
-	user := h.userName(userID)
-	if user == "" {
-		user = userID
-	} else {
-		metadata.User = user
+	if user.name != "" {
+		metadata.User = user.name
 	}
-	h.logger.InfoContext(ctx, "[", user, "] inbound connection to ", metadata.Destination)
+	h.logger.InfoContext(ctx, "[", user.displayName, "] inbound connection to ", metadata.Destination)
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
 func (h *Inbound) newPacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	handshakelock.ClearReadDeadline(ctx)
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	userID, loaded := auth.UserFromContext[string](ctx)
+	handshakelock.ReleaseFromContext(ctx)
+	user, loaded := h.userFromContext(ctx)
 	if !loaded {
+		h.logger.ErrorContext(ctx, "process connection from ", metadata.Source, ": user no longer exists")
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
-	user := h.userName(userID)
-	if user == "" {
-		user = userID
-	} else {
-		metadata.User = user
+	if user.name != "" {
+		metadata.User = user.name
 	}
 	if metadata.Destination.Fqdn == packetaddr.SeqPacketMagicAddress {
 		metadata.Destination = M.Socksaddr{}
 		conn = packetaddr.NewConn(bufio.NewNetPacketConn(conn), metadata.Destination)
-		h.logger.InfoContext(ctx, "[", user, "] inbound packet addr connection")
+		h.logger.InfoContext(ctx, "[", user.displayName, "] inbound packet addr connection")
 	} else {
-		h.logger.InfoContext(ctx, "[", user, "] inbound packet connection to ", metadata.Destination)
+		h.logger.InfoContext(ctx, "[", user.displayName, "] inbound packet connection to ", metadata.Destination)
 	}
 	h.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
