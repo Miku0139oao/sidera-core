@@ -23,14 +23,14 @@ type delayedPacket struct {
 // behavior deterministically in unit tests.
 type simulatedLink struct {
 	net.PacketConn
-	delay   time.Duration
+	delay     time.Duration
 	lossEvery uint64 // drop 1 in N packets when > 0
-	sent    atomic.Uint64
-	mu      sync.Mutex
-	queue   []delayedPacket
-	closed  chan struct{}
-	ready   chan struct{}
-	once    sync.Once
+	sent      atomic.Uint64
+	mu        sync.Mutex
+	queue     []delayedPacket
+	closed    chan struct{}
+	ready     chan struct{}
+	once      sync.Once
 }
 
 func newSimulatedLink(pc net.PacketConn, oneWay time.Duration, lossEvery uint64) *simulatedLink {

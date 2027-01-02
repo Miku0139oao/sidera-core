@@ -213,7 +213,7 @@ func (l *lookTLSState) wrapClient(pkt []byte) ([]byte, error) {
 	out := make([]byte, 5+len(pkt))
 	out[0], out[1], out[2] = 0x17, 3, 3
 	binary.BigEndian.PutUint16(out[3:5], uint16(len(pkt)))
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		out[5+i] = pkt[i] ^ mask[i]
 	}
 	copy(out[17:], pkt[12:])
@@ -232,7 +232,7 @@ func (l *lookTLSState) unwrapServer(wire []byte) ([]byte, error) {
 	var mask [16]byte
 	l.hpBlock.Encrypt(mask[:], body[12:28])
 	pkt := make([]byte, len(body))
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		pkt[i] = body[i] ^ mask[i]
 	}
 	copy(pkt[12:], body[12:])

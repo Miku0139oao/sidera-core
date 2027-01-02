@@ -32,7 +32,7 @@ func TestSenderStripe(t *testing.T) {
 	s.init()
 	now := time.Now()
 	var out sentFrames
-	for i := 0; i < stripeSize; i++ {
+	for i := range stripeSize {
 		f := streamFrame{kind: frameData, data: bytes.Repeat([]byte{byte(i)}, i+1)}
 		if err := s.queue(f, true, 1200, now, out.emit); err != nil {
 			t.Fatal(err)
@@ -42,7 +42,7 @@ func TestSenderStripe(t *testing.T) {
 	if len(out) != stripeSize+2 || len(s.pending) != stripeSize || len(s.sources) != 0 {
 		t.Fatal("expected eight members and two repairs")
 	}
-	for lost := 0; lost < stripeSize; lost++ {
+	for lost := range stripeSize {
 		var r receiver
 		var counts [stripeSize]int
 		out.receive(t, &r, lost, func(f streamFrame) {
@@ -88,7 +88,7 @@ func TestSenderProbesRepairGap(t *testing.T) {
 	now := time.Now()
 	var out sentFrames
 	queue := func() {
-		for i := 0; i < stripeSize; i++ {
+		for i := range stripeSize {
 			if err := s.queue(streamFrame{kind: frameData, offset: uint64(i)}, true, 1200, now, out.emit); err != nil {
 				t.Fatal(err)
 			}
@@ -167,7 +167,7 @@ func TestSenderBurstRecovery(t *testing.T) {
 	s.init()
 	now := time.Now()
 	var out sentFrames
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		if err := s.queue(streamFrame{kind: frameData, offset: uint64(i)}, false, 1200, now, out.emit); err != nil {
 			t.Fatal(err)
 		}
@@ -209,7 +209,7 @@ func TestSenderControlReserve(t *testing.T) {
 	queue := func(f streamFrame) error {
 		return s.queue(f, false, 1200, now, func([]byte) error { return nil })
 	}
-	for i := 0; i < sendWindow; i++ {
+	for range sendWindow {
 		if err := queue(streamFrame{kind: frameData}); err != nil {
 			t.Fatal(err)
 		}
@@ -224,7 +224,7 @@ func TestSenderControlReserve(t *testing.T) {
 			t.Fatalf("frame %+v consumed control reserve", f)
 		}
 	}
-	for i := 0; i < controlReserve; i++ {
+	for i := range controlReserve {
 		f := streamFrame{kind: frameData, fin: true, id: uint64(i)}
 		if i%2 == 1 {
 			f = streamFrame{kind: frameLimit, id: uint64(i)}
@@ -243,7 +243,7 @@ func TestSenderTimeout(t *testing.T) {
 	s.init()
 	now := time.Now()
 	var out sentFrames
-	for i := 0; i < 32; i++ {
+	for range 32 {
 		if err := s.queue(streamFrame{kind: framePing}, false, 1200, now, out.emit); err != nil {
 			t.Fatal(err)
 		}
@@ -251,7 +251,7 @@ func TestSenderTimeout(t *testing.T) {
 	if !s.full() {
 		t.Fatal("window not enforced")
 	}
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		now = now.Add(4 * time.Second)
 		ok, err := s.tick(now, out.emit)
 		if err != nil {
@@ -278,7 +278,7 @@ func TestSenderRecoveryHalvesOnce(t *testing.T) {
 	s.window, s.ssthresh = 100, 100
 	now := time.Now()
 	var out sentFrames
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		if err := s.queue(streamFrame{kind: frameData, offset: uint64(i)}, false, 1200, now, out.emit); err != nil {
 			t.Fatal(err)
 		}
@@ -366,7 +366,7 @@ func TestSenderPacing(t *testing.T) {
 		t.Fatalf("idle wait=%v", w)
 	}
 	free := 0
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		if s.paceWait(fresh) > 0 {
 			break
 		}
@@ -381,7 +381,7 @@ func TestSenderPacing(t *testing.T) {
 	}
 	// 同刻连发 20 包全部计入排程，不会被截断成小额度。
 	at := fresh.Add(time.Second)
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		s.paceAccount(at)
 	}
 	if w := s.paceWait(at); w != 14*time.Millisecond {
@@ -418,7 +418,7 @@ func TestSenderFECOnlyWhenLossy(t *testing.T) {
 	var out sentFrames
 	queueStripe := func() int {
 		before := len(out)
-		for i := 0; i < stripeSize; i++ {
+		for i := range stripeSize {
 			if err := s.queue(streamFrame{kind: frameData, offset: uint64(i)}, true, 1200, now, out.emit); err != nil {
 				t.Fatal(err)
 			}

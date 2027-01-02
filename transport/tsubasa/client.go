@@ -470,7 +470,52 @@ func (c *Client) Closed() bool {
 	}
 }
 
-func (c *Client) Close() { c.shutdown(net.ErrClosed) }
+// Close tells the server that the session is over. Otherwise it would occupy
+// one of the sessions of the server until it times out.
+func (c *Client) Close() {
+	c.mu.Lock()
+	if c.err != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.err = net.ErrClosed
+	close(c.done)
+	c.notify()
+	c.mu.Unlock()
+	// Not every kind of path supports deadlines, but closing ends all writes.
+	timer := time.AfterFunc(100*time.Millisecond, c.closePaths)
+	if len(c.paths) > 0 {
+		c.sendGone(c.paths[0])
+	}
+	timer.Stop()
+	c.closePaths()
+}
+
+func (c *Client) closePaths() {
+	for _, conn := range c.paths {
+		_ = conn.Close()
+	}
+}
+
+func (c *Client) sendGone(conn net.Conn) {
+	own := []byte{0, 1, frameGone}
+	frame := []byte{0x0f}
+	frame = binary.BigEndian.AppendUint16(frame, uint16(len(own)))
+	frame = binary.BigEndian.AppendUint32(frame, c.token)
+	frame = append(frame, own...)
+	for range 2 { // It is not acknowledged.
+		packet, err := c.keys.seal(0, frame)
+		if err == nil && c.look != nil {
+			packet, err = c.look.wrapClient(packet)
+		}
+		if err == nil {
+			_, err = conn.Write(packet)
+		}
+		if err != nil {
+			return
+		}
+	}
+}
 
 func (c *Client) shutdown(err error) {
 	c.mu.Lock()
@@ -485,9 +530,7 @@ func (c *Client) fail(err error) {
 	c.err = err
 	close(c.done)
 	c.notify()
-	for _, conn := range c.paths {
-		conn.Close()
-	}
+	c.closePaths()
 }
 
 func (c *Client) notify() {

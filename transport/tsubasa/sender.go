@@ -448,6 +448,11 @@ func (s *sender) queue(f streamFrame, fec bool, budget int, now time.Time, emit 
 	if len(f.data) > budget {
 		return errStreamPacket
 	}
+	if f.kind == frameDatagram {
+		// Datagrams are not paced. Charging them would hold back the streams.
+		paceNext := s.paceNext
+		defer func() { s.paceNext = paceNext }()
+	}
 	s.fec = fec
 	if s.lossAt.IsZero() {
 		s.lossAt = now

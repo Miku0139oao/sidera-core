@@ -155,7 +155,7 @@ func TestLookQuicShaperRoundTrip(t *testing.T) {
 	mask := shaper.clientMask(pkt)
 	serverWire := make([]byte, quicDataOverheadServer+len(pkt))
 	serverWire[0] = quicShortHeaderByte(true)
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		serverWire[1+i] = pkt[i] ^ mask[i]
 	}
 	copy(serverWire[13:], pkt[12:])
@@ -452,7 +452,7 @@ func buildLookHandshakePacket(hpBlock cipher.Block, payload []byte) []byte {
 	pkt = append(pkt, payload...)
 	mask := quicHeaderMask(hpBlock, pkt[pnOff+4:pnOff+20])
 	pkt[0] ^= mask[0] & 0x0f
-	for j := 0; j < pnLen; j++ {
+	for j := range pnLen {
 		pkt[pnOff+j] ^= mask[j+1]
 	}
 	return pkt

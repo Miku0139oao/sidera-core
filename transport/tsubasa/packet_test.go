@@ -165,8 +165,8 @@ func TestPacketConnLimits(t *testing.T) {
 	c, p := testPacketConn(t)
 	c.sender.window = sendWindow
 	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
-	if _, err := p.WriteTo(make([]byte, c.budget-63), addr); err == nil || len(p.flows) != 0 {
-		t.Fatal("oversized datagram should fail before opening a stream")
+	if _, err := p.WriteTo(make([]byte, c.budget-63), addr); err != nil || len(p.flows) != 0 || len(c.out) != 0 {
+		t.Fatal("oversized datagram should be dropped before opening a stream")
 	}
 	if err := p.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
